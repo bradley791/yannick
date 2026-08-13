@@ -1,0 +1,22 @@
+{
+  "name": "yannick",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "yannick": "./bin/yannick"
+  },
+  "scripts": {
+    "serve": "bun run src/server.ts",
+    "start": "./bin/yannick start",
+    "stop": "./bin/yannick stop",
+    "restart": "./bin/yannick restart",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "queue": "bun run src/cli.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.6.0"
+  }
+}

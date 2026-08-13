@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Bun's lockfile IS committed — collaborators need the same resolved versions.
+# (bun.lockb is the older binary form; this repo uses the text bun.lock.)
+bun.lockb
+
+# Local noise
+*.log
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+
+# Editors
+.idea/
+.vscode/
+*.swp
+
+# State lives in ~/.yannick, never here. These names are listed anyway because a
+# stray copy pulled in for debugging is exactly how internal work gets committed:
+# the narration cache is ~145 KB of prose about real tickets, and a parked task
+# names branches, PRs and review threads. `hygiene.test.ts` fails if one shows up.
+.yannick/
+narrate-cache.json
+dismissed.json
+server.pid
+server.log
+*.task
+env
+denylist.txt

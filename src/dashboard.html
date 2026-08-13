@@ -1,0 +1,1239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yannick</title>
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #fbfbfa; --panel: #fff; --line: #e6e4e0; --line2: #f0eeeb;
+    --ink: #1c1b19; --mute: #66625c; --faint: #9a958d;
+    --now: #c2410c; --soon: #a16207; --later: #8a857d;
+    --ok: #15803d; --bad: #b91c1c; --acc: #1d4ed8;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16171a; --panel: #1c1e21; --line: #2c2f33; --line2: #24272a;
+      --ink: #e8e6e3; --mute: #9c978f; --faint: #6b6762;
+      --now: #fb923c; --soon: #fbbf24; --later: #8f8a83;
+      --ok: #4ade80; --bad: #f87171; --acc: #7ea6ff;
+    }
+  }
+  * { box-sizing: border-box; min-width: 0; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 12.5px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    /* One screen. The page itself never scrolls; panels scroll internally. */
+    overflow: hidden;
+  }
+
+  .app {
+    height: 100vh; display: grid;
+    grid-template-rows: auto 1fr;
+    grid-template-columns: minmax(430px, 1.05fr) minmax(430px, 1fr);
+    grid-template-areas: "head head" "queue side";
+    gap: 8px; padding: 8px 10px 10px;
+  }
+
+  /* ---- header: one line ---- */
+  .head {
+    grid-area: head; display: flex; align-items: center; gap: 10px;
+    flex-wrap: wrap; padding: 0 2px;
+  }
+  h1 { font-size: 13px; font-weight: 650; margin: 0; letter-spacing: -0.01em; white-space: nowrap; }
+  .meta { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .head .spacer { flex: 1; }
+  .head button {
+    background: var(--panel); border: 1px solid var(--line); color: var(--mute);
+    border-radius: 5px; padding: 2px 9px; font-size: 12px; line-height: 1.25;
+    cursor: pointer; font-family: inherit; text-align: center;
+    /* Fixed width and tabular figures so a ticking countdown can't jiggle the
+       header on every frame. */
+    min-width: 74px;
+  }
+  #countdown {
+    font-family: var(--mono); font-size: 11px; font-variant-numeric: tabular-nums;
+    margin-left: 5px;
+  }
+  .head button:hover { color: var(--ink); border-color: var(--mute); }
+  .head button.loading { color: var(--acc); border-color: var(--acc); cursor: default; }
+  /* Spins only while a collect is in flight, so the icon is the progress
+     indicator rather than a number the reader has to interpret. */
+  #spin { display: inline-block; }
+  .head button.loading #spin { animation: spin 0.9s linear infinite; }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    .head button.loading #spin { animation: none; opacity: 0.6; }
+  }
+  .hiddenpill {
+    font-size: 10.5px; color: var(--faint); font-family: var(--mono);
+    border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px;
+    cursor: pointer; background: none;
+  }
+  .hiddenpill:hover { color: var(--ink); border-color: var(--mute); }
+  /* Starting something new is the one action that belongs to the panel rather
+     than to a row, so it lives in the header. */
+  .newtask {
+    margin-left: auto; font: inherit; font-size: 10px; letter-spacing: 0.03em;
+    text-transform: none; font-weight: 500; cursor: pointer;
+    background: none; color: var(--mute);
+    border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px;
+  }
+  .newtask:hover { color: var(--acc); border-color: var(--acc); }
+  .newtask:disabled { opacity: 0.5; cursor: default; }
+  .item.is-hidden { opacity: 0.5; }
+  .dismiss {
+    font: inherit; font-size: 12px; line-height: 1; cursor: pointer;
+    background: none; border: 1px solid transparent; border-radius: 4px;
+    color: var(--faint); padding: 1px 5px;
+  }
+  .dismiss:hover { color: var(--bad); border-color: var(--bad); }
+  .errpill {
+    font-size: 10.5px; color: var(--bad); font-family: var(--mono);
+    border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent);
+    border-radius: 999px; padding: 1px 7px; cursor: help;
+  }
+
+  /* ---- panels ---- */
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    display: flex; flex-direction: column; overflow: hidden; min-height: 0;
+  }
+  .panel > h2 {
+    margin: 0; padding: 6px 10px 5px; flex: 0 0 auto;
+    font-size: 10px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.07em;
+    color: var(--faint); border-bottom: 1px solid var(--line2);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .panel > h2 .n { color: var(--mute); font-weight: 500; letter-spacing: 0; }
+  .body { overflow-y: auto; overflow-x: hidden; padding: 4px 0; flex: 1 1 auto; min-height: 0; }
+  .body::-webkit-scrollbar { width: 7px; }
+  .body::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
+
+  #queue { grid-area: queue; }
+  /* Flex rather than fixed grid rows: Streams takes the slack, and a collapsed
+     panel shrinks to its header instead of holding empty space open. */
+  .side { grid-area: side; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .side > .panel { flex: 0 0 auto; }
+  .side > .grow { flex: 1 1 auto; }
+  /* Streams and Blocked are the two lists that grow; the rest size to content. */
+  #blocked-panel { flex: 1 1 auto; min-height: 84px; }
+
+  /* ---- collapsible panels (native <details>) ---- */
+  details.panel > summary {
+    margin: 0; padding: 6px 10px 5px; cursor: pointer; list-style: none;
+    font-size: 10px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.07em;
+    color: var(--faint); display: flex; align-items: center; gap: 6px;
+  }
+  details.panel > summary::-webkit-details-marker { display: none; }
+  details.panel > summary::before {
+    content: "›"; display: inline-block; transition: transform .15s;
+    font-size: 12px; line-height: 1;
+  }
+  details.panel[open] > summary::before { transform: rotate(90deg); }
+  details.panel[open] > summary { border-bottom: 1px solid var(--line2); }
+  details.panel > summary:hover { color: var(--mute); }
+  details.panel > summary .n { color: var(--mute); font-weight: 500; letter-spacing: 0; }
+  details.panel > summary .hint {
+    margin-left: auto; text-transform: none; letter-spacing: 0;
+    font-weight: 400; font-size: 10px; color: var(--faint);
+  }
+  /* Open panels get a bounded, scrollable body so they can't push others off. */
+  details.panel[open] { flex: 1 1 auto; min-height: 0; }
+  details.panel[open] > .body { max-height: 100%; }
+  .sub-note {
+    padding: 4px 10px 5px; font-size: 10.5px; color: var(--faint);
+    border-bottom: 1px solid var(--line2);
+  }
+
+  /* ---- queue rows: dense, one action each ---- */
+  .item {
+    display: grid; grid-template-columns: 22px 68px 1fr auto; gap: 8px;
+    align-items: center; padding: 5px 10px;
+    border-bottom: 1px solid var(--line2);
+  }
+  .item:last-child { border-bottom: 0; }
+  .item:hover { background: color-mix(in srgb, var(--acc) 4%, transparent); }
+  .verb {
+    font-family: var(--mono); font-size: 9px; font-weight: 650; letter-spacing: 0.04em;
+    padding: 2px 0; border-radius: 3px; text-align: center; color: var(--later);
+    background: color-mix(in srgb, var(--later) 13%, transparent);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .now .verb  { color: var(--now);  background: color-mix(in srgb, var(--now) 15%, transparent); }
+  .soon .verb { color: var(--soon); background: color-mix(in srgb, var(--soon) 15%, transparent); }
+  .headline {
+    font-weight: 600; font-size: 12.5px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .headline { font-size: 13px; }
+  /* The identifiers inside a headline are the shortest path to the thing itself,
+     so they are links. Underlined rather than coloured: the sentence has to keep
+     reading as one instruction. */
+  .headline a {
+    color: inherit; text-decoration: underline; text-underline-offset: 2px;
+    text-decoration-color: color-mix(in srgb, var(--acc) 55%, transparent);
+  }
+  .headline a:hover { color: var(--acc); text-decoration-color: var(--acc); }
+  /* The headline is the instruction; this is which change it is about — a PR's
+     own title, not a summary of it. Both are clamped to one line each, so the
+     queue length is what decides whether the page fits, never how verbose one
+     PR title happens to be. Full text is on the title attribute, and
+     `yannick why <id>` has all of it. */
+  .sub {
+    font-size: 11px; color: var(--faint); margin-top: 1px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  /* One line per PR under a grouped row, so a stack can be dealt with a PR at a
+     time without giving up the single row it collapsed into. */
+  .parts-toggle {
+    font-family: var(--mono); font-size: 10px; color: var(--faint);
+    background: none; border: 0; padding: 0; cursor: pointer;
+  }
+  .parts-toggle:hover { color: var(--acc); }
+  .parts { display: flex; flex-direction: column; gap: 2px; margin: 3px 0 1px; }
+  .part { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .part .num { font-family: var(--mono); font-size: 10px; flex: none; }
+  .part .title {
+    font-size: 11px; color: var(--mute); min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .part button {
+    flex: none; font: inherit; font-size: 10px; cursor: pointer;
+    background: none; color: var(--mute);
+    border: 1px solid var(--line); border-radius: 4px; padding: 0 5px;
+  }
+  .part button:hover { border-color: var(--acc); color: var(--acc); }
+
+  .acts { display: flex; gap: 4px; align-items: center; white-space: nowrap; }
+  .acts a, .acts button {
+    font: inherit; font-size: 10.5px; text-decoration: none; cursor: pointer;
+    background: none; color: var(--mute);
+    border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px;
+  }
+  .acts a:hover, .acts button:hover { border-color: var(--acc); color: var(--acc); }
+  .ref { font-family: var(--mono); font-size: 10px; color: var(--faint); }
+  /* Countdown to a dueDate or SLA. Colour and icon escalate together so the row
+     reads as urgent before any of the words are. */
+  .clock {
+    font-family: var(--mono); font-size: 10.5px; font-variant-numeric: tabular-nums;
+    white-space: nowrap; margin-right: 6px; cursor: help;
+  }
+  .clock.c-over { color: var(--bad); font-weight: 700; }
+  .clock.c-soon { color: var(--now); font-weight: 650; }
+  .clock.c-near { color: var(--soon); }
+  .clock.c-far  { color: var(--faint); }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.45; } }
+  .clock.c-over, .clock.c-soon { animation: pulse 2s ease-in-out infinite; }
+  @media (prefers-reduced-motion: reduce) { .clock { animation: none !important; } }
+  /* Something is mid-turn on this row's branch. Deliberately the same slot as the
+     clock, so a row has at most one status chip before its instruction. */
+  .wip {
+    display: inline-flex; align-items: center; gap: 5px; margin-right: 7px;
+    font-family: var(--mono); font-size: 10px; letter-spacing: 0.03em;
+    color: var(--acc); white-space: nowrap; cursor: help; vertical-align: 1px;
+  }
+  .wip i {
+    width: 8px; height: 8px; border-radius: 50%; display: inline-block;
+    border: 1.5px solid color-mix(in srgb, var(--acc) 30%, transparent);
+    border-top-color: var(--acc); animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  /* Motion is the whole signal, so without it the dot stays and reads as a state. */
+  @media (prefers-reduced-motion: reduce) { .wip i { animation: none; } }
+  .ref a { color: var(--faint); }
+  .ref a:hover { color: var(--acc); text-decoration: underline; }
+  /* 1–10 importance. Colour tracks the number so the eye sorts before reading. */
+  .rank {
+    font-family: var(--mono); font-size: 12px; font-weight: 700;
+    text-align: right; font-variant-numeric: tabular-nums;
+    color: var(--later); cursor: help;
+  }
+  .rank.r-hi { color: var(--now); }
+  .rank.r-mid { color: var(--soon); }
+  .rank.r-lo { color: var(--acc); }
+
+  /* ---- tables ---- */
+  table { border-collapse: collapse; width: 100%; }
+  th {
+    position: sticky; top: 0; background: var(--panel); z-index: 1;
+    text-align: left; font-weight: 550; font-size: 9.5px; color: var(--faint);
+    text-transform: uppercase; letter-spacing: 0.05em;
+    padding: 2px 7px 4px; white-space: nowrap;
+  }
+  td { padding: 3.5px 7px; border-top: 1px solid var(--line2); white-space: nowrap; font-size: 11.5px; }
+  tr:hover td { background: color-mix(in srgb, var(--acc) 4%, transparent); }
+  td.name { font-weight: 600; }
+  .mono { font-family: var(--mono); font-size: 10.5px; }
+  .trunc { max-width: 1px; width: 40%; overflow: hidden; text-overflow: ellipsis; }
+  /* The PRs under a grouped Blocked row: indented, quieter, same columns. */
+  .part-row > td { border-top: 0; padding-top: 0; }
+  .part-row > td:nth-child(2) { padding-left: 12px; }
+  .pill {
+    display: inline-block; font-size: 9.5px; font-family: var(--mono);
+    padding: 0 5px; border-radius: 999px; border: 1px solid var(--line); color: var(--mute);
+  }
+  .pill.waiting { color: var(--now); border-color: var(--now); font-weight: 650; }
+  .pill.busy { color: var(--ok); border-color: var(--ok); }
+  .pill.idle { color: var(--soon); border-color: var(--soon); }
+  .bad { color: var(--bad); } .ok { color: var(--ok); }
+  .mute { color: var(--mute); } .faint { color: var(--faint); }
+  a { color: var(--acc); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .empty { color: var(--faint); font-style: italic; padding: 6px 10px; font-size: 11.5px; }
+  .line { padding: 3px 10px; font-size: 11.5px; border-bottom: 1px solid var(--line2); }
+  .line:last-child { border-bottom: 0; }
+  .line.alarm { color: var(--bad); }
+  .toast {
+    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+    background: var(--ink); color: var(--bg); padding: 6px 12px; border-radius: 6px;
+    font-size: 11.5px; opacity: 0; transition: opacity .18s; pointer-events: none; max-width: 90vw;
+  }
+  .toast.show { opacity: 1; }
+
+  /* Narrow screens: stack, and let the page scroll rather than crush panels. */
+  @media (max-width: 900px) {
+    body { overflow: auto; }
+    .app { height: auto; grid-template-columns: 1fr; grid-template-areas: "head" "queue" "side"; }
+    #queue { min-height: 60vh; }
+    .side { grid-template-rows: auto auto auto; }
+    .panel { max-height: 70vh; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="head">
+    <h1>Yannick</h1>
+    <span class="meta" id="meta">loading…</span>
+    <span id="errslot"></span>
+    <span id="hiddenslot"></span>
+    <span class="spacer"></span>
+    <button id="refresh" title="Refresh now (r)" aria-label="Refresh now"><span id="spin">↻</span><span id="countdown"></span></button>
+  </div>
+
+  <section class="panel" id="queue">
+    <h2>Next <span class="n" id="queue-n"></span>
+      <button class="newtask" data-new-task title="Borrow a clean checkout, put it on an up-to-date main, and open a Claude session in auto mode with nothing loaded — for work the queue does not know about yet.">new task</button>
+    </h2>
+    <div class="body" id="queue-body"></div>
+  </section>
+
+  <div class="side">
+    <section class="panel grow">
+      <h2>Streams <span class="n" id="streams-n"></span></h2>
+      <div class="body"><table id="streams"></table></div>
+    </section>
+
+    <!-- The complement to Next: Next is what he can act on, this is what he is
+         waiting on other people for. -->
+    <section class="panel" id="blocked-panel">
+      <h2>Blocked <span class="n" id="blocked-n"></span>
+        <span class="hint" style="margin-left:auto;text-transform:none;letter-spacing:0;font-weight:400;font-size:10px;color:var(--faint)">waiting on someone else</span>
+      </h2>
+      <div class="body"><table id="blocked"></table></div>
+    </section>
+
+    <!-- Landing on its own. Separate from Blocked because nobody is waiting. -->
+    <section class="panel" id="mq-panel">
+      <h2>In merge queue <span class="n" id="mq-n"></span>
+        <span class="hint" style="margin-left:auto;text-transform:none;letter-spacing:0;font-weight:400;font-size:10px;color:var(--faint)">landing on its own</span>
+      </h2>
+      <div class="body"><table id="mq"></table></div>
+    </section>
+
+    <!-- Collapsed by default: mostly redundant with Next, but it is the only
+         place that answers "what is the status of everything assigned to me". -->
+    <details class="panel" id="tickets-panel">
+      <summary>
+        All my tickets <span class="n" id="tickets-n"></span>
+        <span class="hint">assigned to me, excluding backlog</span>
+      </summary>
+      <div class="body"><table id="tickets"></table></div>
+    </details>
+
+    <section class="panel" id="mismatch-panel">
+      <h2>Doesn't add up <span class="n" id="drift-n"></span></h2>
+      <div class="sub-note">Where Linear, git, and GitHub disagree with each other.</div>
+      <div class="body" id="drift"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Local dev servers <span class="n" id="ports-n"></span></h2>
+      <div class="sub-note">Which checkout owns each running instance's ports.</div>
+      <div class="body" id="ports"></div>
+    </section>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+// Everything rendered here is local-only and may name a checkout freely.
+// Nothing on this page is ever sent outbound.
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+/**
+ * The PR link for a row, or null.
+ *
+ * A chip wins when there is one — that is the case where the artifact button
+ * points at a session or a plan and the PR was given its own chip instead.
+ */
+function prUrlFor(it) {
+  if (!it.pr) return null;
+  const chip = (it.links || []).find((l) => l.label === `#${it.pr}`);
+  if (chip) return chip.url;
+  const ref = String(it.artifact?.ref || "");
+  const kind = it.artifact?.kind;
+  return ref.startsWith("http") && (kind === "pr" || kind === "thread") ? ref : null;
+}
+
+/**
+ * A headline with its own identifiers turned into links — "Resolve comments on
+ * #45322" gets you to the PR without hunting for the button on the right.
+ *
+ * Only the row's OWN pr and ticket are matched, and only where a URL was
+ * actually resolved, so a link can never point somewhere invented. One pass over
+ * the raw text, escaping each piece as it goes: an inserted URL is never
+ * rescanned, so a ticket key inside a Linear URL cannot be linked again.
+ */
+function linkifyHeadline(text, targets) {
+  const live = targets.filter(([token, url]) => token && url && text.includes(token));
+  if (!live.length) return esc(text);
+
+  const pattern = live.map(([t]) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return String(text)
+    .split(new RegExp(`(${pattern})`, "g"))
+    .map((part) => {
+      const hit = live.find(([token]) => token === part);
+      if (!hit) return esc(part);
+      return `<a href="${esc(hit[1])}" target="_blank" rel="noopener" title="${esc(hit[1])}">${esc(part)}</a>`;
+    })
+    .join("");
+}
+
+function relTime(ms) {
+  if (!ms) return "—";
+  const s = Math.round((Date.now() - ms) / 1000);
+  if (s < 60) return s + "s";
+  const m = Math.round(s / 60);
+  if (m < 60) return m + "m";
+  const h = Math.round(m / 60);
+  return h < 48 ? h + "h" : Math.round(h / 24) + "d";
+}
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove("show"), 2400);
+}
+
+/**
+ * Countdown chip for a deadline.
+ *
+ * Escalates icon AND colour together, so urgency is legible before the text is
+ * read — and survives being glanced at from across the room.
+ */
+/**
+ * "work in progress": a session is mid-turn on this row's branch.
+ *
+ * Takes the clock's slot when both apply — a row gets one status chip, and the
+ * fact that something is moving right now beats a countdown.
+ */
+function wipChip(item) {
+  if (!item.working) return "";
+  const since = item.working.lastActivityAt ? `, last moved ${relTime(item.working.lastActivityAt)} ago` : "";
+  return `<span class="wip" title="A Claude session in ${esc(item.working.checkout)} is working on this right now${esc(since)}"><i></i>wip</span>`;
+}
+
+function clockChip(item) {
+  if (!item.deadline) return "";
+  const ms = Date.parse(item.deadline) - Date.now();
+  if (!Number.isFinite(ms)) return "";
+
+  const hours = ms / 3600000;
+  const abs = Math.abs(hours);
+  const amount = abs < 1 ? `${Math.max(1, Math.round(abs * 60))}m`
+    : abs < 48 ? `${Math.round(abs)}h`
+    : `${Math.round(abs / 24)}d`;
+
+  let cls, icon, text;
+  if (ms < 0)            { cls = "c-over"; icon = "🔴"; text = `${amount} late`; }
+  else if (hours <= 24)  { cls = "c-soon"; icon = "⏰"; text = amount; }
+  else if (hours <= 72)  { cls = "c-near"; icon = "⏳"; text = amount; }
+  else                   { cls = "c-far";  icon = "🗓"; text = amount; }
+
+  const kind = item.deadlineKind === "sla" ? "SLA" : "Due";
+  const when = new Date(item.deadline).toLocaleString();
+  return `<span class="clock ${cls}" title="${esc(kind)} ${esc(when)}">${icon} ${esc(text)}</span>`;
+}
+
+const VERB = {
+  REVIEW_PLAN: "plan", UNBLOCK_CLAUDE: "unblock", RESUME_CLAUDE: "resume", WRITE_CODE: "code",
+  COMMENT_LINEAR: "linear", REVIEW_PR: "review", FIX_CI: "ci",
+  RESOLVE_CONFLICT: "conflict", MERGE: "merge", FINISH_DRAFT: "draft",
+  START_TICKET: "start", RECONCILE: "drift", PORT_CONFLICT: "ports",
+};
+
+let showHidden = false;
+/** Grouped rows whose per-PR list is open. Local UI state, like showHidden. */
+const expanded = new Set();
+
+/**
+ * The PRs a grouped row stands for: number, title, link.
+ *
+ * Read from the chips the group already carries, with the title looked up in the
+ * snapshot rather than stored twice. Empty for a plain row — one PR needs no list.
+ */
+function partsOf(item, snapshot) {
+  const links = item.links || [];
+  if (links.length < 2) return [];
+  return links.map((l) => {
+    const number = Number(l.label.replace(/^#/, ""));
+    const pr = (snapshot?.pullRequests || []).find((p) => p.number === number);
+    return { number, url: l.url, title: pr?.title || "" };
+  });
+}
+
+/**
+ * The per-PR layer under a grouped row: title, link, and its own hand-off.
+ *
+ * Collapsed by default, because the whole point of grouping was to get one line
+ * back — and open when you want to deal with one PR of the stack rather than all
+ * of it. Nothing here is a second source of truth: the numbers and links are the
+ * group's own chips, and the button posts the same endpoint with one PR named.
+ */
+function partsBlock(item, parts) {
+  if (parts.length < 2) return "";
+  const open = expanded.has(item.id);
+  const owed = (item.blockers || []).includes("WRITE_CODE");
+
+  const toggle = `<button class="parts-toggle" data-expand="${esc(item.id)}" title="${open ? "Hide" : "Show"} the ${parts.length} PRs in this stack">${parts.length} PRs ${open ? "▾" : "▸"}</button>`;
+  if (!open) return `<div class="sub">${toggle}</div>`;
+
+  const rows = parts
+    .map(
+      (p) => `<div class="part">
+        <a class="num" href="${esc(p.url)}" target="_blank" rel="noopener">#${p.number}</a>
+        <span class="title" title="${esc(p.title)}">${esc(p.title || "—")}</span>
+        ${owed ? `<button data-hand-off="comments" data-id="${esc(item.id)}" data-pr="${p.number}" title="Work only #${p.number}'s review threads, on its own branch">resolve comments</button>` : ""}
+      </div>`,
+    )
+    .join("");
+
+  return `<div class="sub">${toggle}</div><div class="parts">${rows}</div>`;
+}
+
+function renderQueue(queue, workspaces) {
+  $("queue-n").textContent = queue.length ? `${queue.length}` : "";
+  if (!queue.length && !showHidden) {
+    $("queue-body").innerHTML = '<div class="empty ok">Nothing is waiting on you.</div>';
+    return;
+  }
+
+  $("queue-body").innerHTML = queue.map((it) => {
+    const ref = String(it.artifact?.ref || "");
+    const parts = partsOf(it, current?.snapshot);
+    const acts = [];
+    // Whatever the link button names does not need repeating in the ref text.
+    let linked = null;
+    if (ref.startsWith("http") && !(it.links || []).length) {
+      // Name the thing rather than the verb: "#45322" tells you where you are
+      // going, "open" doesn't.
+      linked = it.pr ? `#${it.pr}` : (it.ticket ?? null);
+      acts.push(
+        `<a href="${esc(ref)}" target="_blank" rel="noopener">${esc(linked ?? "open")}</a>`,
+      );
+    } else if (ref.startsWith("/")) {
+      acts.push(`<button data-copy="${esc(ref)}">copy</button>`);
+    }
+    // No "term" button: opening a terminal on the row's branch guessed at a
+    // checkout to borrow and got it wrong often enough to be worse than useless.
+    // cmux/cd goes to the checkout the work is actually in.
+    //
+    // "fix conflicts" is the exception, because there the branch is not a guess:
+    // the conflict was found on it. It opens a terminal there and asks Claude to
+    // do the rebase in front of you.
+    if ((it.blockers || []).includes("RESOLVE_CONFLICT") && it.branch) {
+      acts.push(
+        `<button data-hand-off="conflicts" data-id="${esc(it.id)}" title="Open a terminal on ${esc(it.branch)} and ask Claude to rebase, resolve the conflicts and push. It runs where you can watch it.">fix conflicts</button>`,
+      );
+    }
+    // Shown on every row that owes comments, even when work in flight will make
+    // the server refuse: a button that silently disappears is a mystery, and the
+    // refusal names the checkout and what is in it. The server decides — the rule
+    // is not duplicated here.
+    //
+    // A stack-grouped row has no branch of its own — its members each have one —
+    // so `parts` is what says the row covers PRs, not `branch`.
+    if ((it.blockers || []).includes("WRITE_CODE") && (it.branch || parts.length)) {
+      const all = parts.length > 1;
+      acts.push(
+        `<button data-hand-off="comments" data-id="${esc(it.id)}" title="Ask Claude to work the review threads${all ? ` on all ${parts.length} PRs, bottom-up as one pass` : ` on ${esc(it.branch)}`}: fix what it can, ask about what it can't, reply and resolve the rest, then push. Uses the checkout already on the branch when nothing is in flight there, otherwise borrows a clean one — and tells you if neither is safe.">${all ? "resolve all comments" : "resolve comments"}</button>`,
+      );
+    }
+    // Someone else's PR, or their whole stack: read it for me first.
+    if (it.verb === "REVIEW_PR") {
+      acts.push(
+        `<button data-hand-off="review" data-id="${esc(it.id)}" title="Borrow a clean checkout, check the PR out with gh and ask Claude to review it in auto mode — the PR's diff against its base, largest changes called out first. It reports back to you and posts nothing.">review</button>`,
+      );
+    }
+    // An unstarted ticket: hand it to Claude to think about, or to just do.
+    if (it.verb === "START_TICKET" && it.ticket) {
+      acts.push(
+        `<button data-hand-off="plan" data-id="${esc(it.id)}" title="Borrow a clean checkout on an up-to-date main and ask Claude, in plan mode, to read ${esc(it.ticket)} and come up with a plan. It writes nothing.">plan work</button>`,
+        `<button data-hand-off="auto" data-id="${esc(it.id)}" title="Borrow a clean checkout, branch off main and ask Claude, in auto mode, to do ${esc(it.ticket)} end to end and open a PR. It is told to stop and report if the ticket turns out not to be small.">auto work</button>`,
+      );
+    }
+    if (it.checkoutPath) {
+      acts.push(`<button data-jump="${esc(it.checkoutPath)}" title="${workspaces[it.checkoutPath] ? "Open this checkout in cmux" : "Copy a cd command — no cmux workspace for this checkout"}">${workspaces[it.checkoutPath] ? "cmux" : "cd"}</button>`);
+    }
+    acts.push(
+      it.dismissed
+        ? `<button class="dismiss" data-undismiss="${esc(it.id)}" title="Bring back">↺</button>`
+        : `<button class="dismiss" data-dismiss="${esc(it.id)}" title="Dismiss — hides it for good, undo from the header">×</button>`,
+    );
+    // A grouped card covers several PRs; one chip each beats a lone button.
+    const chips = (it.links || []).map((l) =>
+      `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)}</a>`).join("");
+
+    // Steps are not rendered either — the headline is the instruction. They stay
+    // in the payload for the "why" command and the CLI, and on hover here.
+    const steps = (it.suggestedSteps || []).join("  •  ");
+
+    // Chips already list every PR in a group, so those are covered too.
+    const chipLabels = new Set((it.links || []).map((l) => l.label));
+    const refs = [
+      // The ticket links to Linear when we know its URL; a bare identifier you
+      // have to go and search for is not much use.
+      it.ticket && it.ticketUrl
+        ? `<a href="${esc(it.ticketUrl)}" target="_blank" rel="noopener">${esc(it.ticket)}</a>`
+        : it.ticket
+          ? esc(it.ticket)
+          : null,
+      it.pr ? `#${it.pr}` : null,
+    ]
+      .filter((r, i) => {
+        const plain = i === 0 ? it.ticket : it.pr ? `#${it.pr}` : null;
+        return r && plain && plain !== linked && !chipLabels.has(plain);
+      })
+      .join(" · ");
+
+    const rankClass = it.rank >= 8 ? "r-hi" : it.rank >= 6 ? "r-mid" : it.rank >= 4 ? "r-lo" : "";
+    // Hovering the number explains it, so the ranking can be tuned on evidence.
+    const why = (it.factors || [])
+      .map((f) => `${f.points >= 0 ? "+" : ""}${f.points}  ${f.note}`).join("\n");
+
+    return `<div class="item ${esc(it.urgency)}${it.dismissed ? " is-hidden" : ""}">
+      <span class="rank ${rankClass}" title="score ${it.score}\n${esc(why)}">${it.rank}</span>
+      <span class="verb" title="${esc(it.verb)}">${esc(VERB[it.verb] || it.verb)}</span>
+      <div>
+        <!-- The detail paragraph is deliberately not rendered: the headline
+             says what to do and the steps say how. It is still in the payload
+             and in the "why" command when the full context is wanted. -->
+        <div class="headline" title="${esc([it.detail, steps].filter(Boolean).join("\n\n"))}">${wipChip(it) || clockChip(it)}${linkifyHeadline(it.headline, [[`#${it.pr}`, prUrlFor(it)], [it.ticket, it.ticketUrl]])}</div>
+        ${it.subtitle ? `<div class="sub" title="${esc(it.subtitle)}">${esc(it.subtitle)}</div>` : ""}
+        ${partsBlock(it, parts)}
+      </div>
+      <div class="acts">${refs ? `<span class="ref">${refs}</span>` : ""}${chips}${acts.join("")}</div>
+    </div>`;
+  }).join("");
+}
+
+function prCell(pr, stack) {
+  const bits = [];
+  if (pr) {
+    bits.push(`<a href="${esc(pr.graphiteUrl || pr.url)}" target="_blank" rel="noopener" title="Open in Graphite">#${pr.number}</a>`);
+    if (pr.ci === "FAILURE" || pr.ci === "ERROR") bits.push('<span class="bad">✗</span>');
+    else if (pr.ci === "SUCCESS") bits.push('<span class="ok">✓</span>');
+    else if (pr.ci === "PENDING") bits.push('<span class="faint">…</span>');
+    if (pr.reviewDecision === "APPROVED") bits.push('<span class="ok">appr</span>');
+    // "behind" never blocks a merge in this repo, so it is not shown.
+    if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
+      bits.push('<span class="bad">CONF</span>');
+    }
+    const owed = (pr.unresolvedThreads || []).filter((t) => t.owed === "me").length;
+    if (owed) bits.push(`<span class="bad">${owed}◀</span>`);
+  }
+
+  return bits.join(" ") || '<span class="faint">—</span>';
+}
+
+function renderStreams(streams, workspaces) {
+  $("streams-n").textContent = streams.length;
+  $("streams").innerHTML =
+    `<thead><tr><th>checkout</th><th>ticket</th><th>branch</th><th>sess</th><th>last</th><th>local</th><th>pr</th><th></th></tr></thead><tbody>` +
+    streams.map((s) => {
+      const c = s.checkout, sess = s.session;
+      return `<tr>
+        <td class="name">${esc(c.name.replace(/^<repo>-?/, "") || "<repo>")}</td>
+        <td class="mono">${s.ticket ? esc(s.ticket) : '<span class="faint">—</span>'}</td>
+        <td class="mono trunc" title="${esc(c.branch || "")}">${esc(c.branch || "detached")}</td>
+        <td>${sess ? `<span class="pill ${esc(sess.status)}">${esc(sess.status)}</span>` : '<span class="faint">—</span>'}</td>
+        <td class="faint mono">${sess ? esc(relTime(sess.lastActivityAt)) : "—"}</td>
+        <td class="mono">${c.dirtyCount ? `<span class="bad">${c.dirtyCount}●</span>` : '<span class="faint">—</span>'}</td>
+        <td class="mono">${prCell(s.pr, s.stack)}</td>
+        <td><button data-jump="${esc(c.path)}" title="${workspaces[c.path] ? "Open in cmux" : "Copy a cd command"}" style="font-size:10px;padding:0 5px;background:none;border:1px solid var(--line);border-radius:4px;color:var(--mute);cursor:pointer">${workspaces[c.path] ? "cmux" : "cd"}</button></td>
+      </tr>`;
+    }).join("") + "</tbody>";
+}
+
+function renderTickets(issues, streams) {
+  $("tickets-n").textContent = issues.length;
+  if (!issues.length) {
+    $("tickets").innerHTML = '<tbody><tr><td class="empty">No ticket data.</td></tr></tbody>';
+    return;
+  }
+  const active = new Set(streams.map((s) => s.ticket).filter(Boolean));
+  const order = { "In Progress": 0, "In Review": 1, "Needs Input": 2, Paused: 3, Todo: 4 };
+  const sorted = [...issues].sort((a, b) =>
+    (order[a.state] ?? 9) - (order[b.state] ?? 9) ||
+    (a.priority || 9) - (b.priority || 9));
+
+  $("tickets").innerHTML =
+    `<thead><tr><th>ticket</th><th>state</th><th>pri</th><th>title</th><th>local</th></tr></thead><tbody>` +
+    sorted.map((i) => `<tr>
+      <td class="mono"><a href="${esc(i.url)}" target="_blank" rel="noopener">${esc(i.identifier)}</a></td>
+      <td class="faint">${esc(i.state)}</td>
+      <td class="faint">${esc((i.priorityName || "").replace("No priority", "—"))}</td>
+      <td class="trunc" title="${esc(i.title)}">${esc(i.title)}</td>
+      <td>${active.has(i.identifier) ? '<span class="ok" title="checked out locally">●</span>' : '<span class="faint">—</span>'}</td>
+    </tr>`).join("") + "</tbody>";
+}
+
+const BLOCKED_LABEL = {
+  "awaiting-review": "waiting for review",
+  "awaiting-rereview": "waiting for re-review",
+  "awaiting-ci": "waiting on CI",
+  "awaiting-downstack": "blocked downstack",
+  "needs-input": "needs input",
+  paused: "paused",
+  "blocked-by-ticket": "blocked by ticket",
+};
+
+function renderBlocked(blocked) {
+  $("blocked-n").textContent = blocked.length || "";
+  if (!blocked.length) {
+    $("blocked").innerHTML = '<tbody><tr><td class="empty">Nothing is waiting on anyone else.</td></tr></tbody>';
+    return;
+  }
+  $("blocked").innerHTML =
+    `<thead><tr><th>ticket</th><th>pr</th><th>blocked on</th><th>who</th><th>for</th><th>title</th></tr></thead><tbody>` +
+    blocked.map((b) => {
+      // A grouped row stands for several PRs; the count opens them, so the ticket
+      // stays one line without hiding which PRs it is made of.
+      const key = `blocked:${b.ticket}`;
+      const open = expanded.has(key);
+      const prCell = b.parts?.length
+        ? `<button class="parts-toggle" data-expand="${esc(key)}" title="${open ? "Hide" : "Show"} the ${b.parts.length} PRs waiting under ${esc(b.ticket)}">${b.parts.length} PRs ${open ? "▾" : "▸"}</button>`
+        : b.pr && b.url
+          ? `<a href="${esc(b.url)}" target="_blank" rel="noopener">#${b.pr}</a>`
+          : '<span class="faint">—</span>';
+
+      const head = `<tr>
+      <td class="mono">${b.ticket ? esc(b.ticket) : '<span class="faint">—</span>'}</td>
+      <td class="mono">${prCell}</td>
+      <td>${esc(BLOCKED_LABEL[b.reason] || b.reason)}</td>
+      <td class="faint">${esc(b.waitingOn)}</td>
+      <td class="faint mono">${esc(relTime(Date.parse(b.since)))}</td>
+      <td class="trunc mute" title="${esc(b.title)}">${esc(b.title)}</td>
+    </tr>`;
+      if (!open || !b.parts?.length) return head;
+
+      return head + b.parts.map((p) => `<tr class="part-row">
+      <td></td>
+      <td class="mono">${p.url ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">#${p.pr}</a>` : `#${p.pr}`}</td>
+      <td class="faint">${esc(BLOCKED_LABEL[p.reason] || p.reason)}</td>
+      <td class="faint">${esc(p.waitingOn)}</td>
+      <td></td>
+      <td class="trunc faint" title="${esc(p.title)}">${esc(p.title)}</td>
+    </tr>`).join("");
+    }).join("") + "</tbody>";
+}
+
+function renderMergeQueue(rows) {
+  $("mq-n").textContent = rows.length || "";
+  if (!rows.length) {
+    $("mq").innerHTML = '<tbody><tr><td class="empty">Nothing queued.</td></tr></tbody>';
+    return;
+  }
+  $("mq").innerHTML =
+    `<thead><tr><th>ticket</th><th>pr</th><th>queued</th><th>title</th></tr></thead><tbody>` +
+    rows.map((r) => `<tr>
+      <td class="mono">${r.ticket ? esc(r.ticket) : '<span class="faint">—</span>'}</td>
+      <td class="mono"><a href="${esc(r.url)}" target="_blank" rel="noopener">#${r.number}</a></td>
+      <td class="faint mono">${esc(r.since || "—")}</td>
+      <td class="trunc mute" title="${esc(r.title)}">${esc(r.title)}</td>
+    </tr>`).join("") + "</tbody>";
+}
+
+function renderDrift(drift) {
+  $("drift-n").textContent = drift.length || "";
+  $("drift").innerHTML = drift.length
+    ? drift.map((d) => `<div class="line mute">${esc(d.summary)}</div>`).join("")
+    : '<div class="empty">Everything lines up.</div>';
+}
+
+function renderPorts(blocks) {
+  const list = blocks || [];
+  $("ports-n").textContent = list.length || "";
+  if (!list.length) {
+    $("ports").innerHTML = '<div class="empty">Nothing running.</div>';
+    return;
+  }
+
+  $("ports").innerHTML = list.map((b) => {
+    const owners = (b.owners || []).map((o) => o.split("/").pop());
+    if (b.contended) {
+      // The brad-local trap: two checkouts sharing one instance's ports serves
+      // mixed code from two branches with no error anywhere.
+      return `<div class="line alarm"><strong>Instance ${b.index} spans ${b.owners.length} checkouts</strong>
+        — ${esc(owners.join(", "))}. It may be serving mixed code from two branches.
+        <div class="ref" style="margin-top:3px">${b.listeners.map((l) =>
+          `${l.port}→${esc(String(l.checkout || l.cwd || "?").split("/").pop())}`).join(" · ")}</div></div>`;
+    }
+    return `<div class="line"><span class="mono faint">instance ${b.index}</span>
+      &nbsp;${esc(owners.join(", ") || "unattributed")}
+      <span class="faint">· ${b.listeners.length} port${b.listeners.length > 1 ? "s" : ""}</span></div>`;
+  }).join("");
+}
+
+async function jump(path, workspaces) {
+  if (!workspaces[path]) {
+    await navigator.clipboard?.writeText("cd " + path).catch(() => {});
+    toast("No cmux workspace — copied: cd " + path);
+    return;
+  }
+  try {
+    const res = await fetch("/api/jump", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ checkout: path }),
+    });
+    const out = await res.json();
+    toast(out.ok ? "cmux → " + path.split("/").pop() : (out.error || "could not switch to cmux"));
+  } catch (err) { toast("cmux switch failed: " + err.message); }
+}
+
+let current = null;
+let loading = false;
+let collectedAt = null;
+let capsLabel = "report-only";
+
+/** Re-rendered every tick so the age doesn't sit frozen at "0s ago". */
+function renderMeta() {
+  $("meta").textContent = collectedAt
+    ? `${relTime(collectedAt)} ago · ${capsLabel}`
+    : capsLabel;
+}
+
+/**
+ * Rows handed to Claude in the last couple of minutes.
+ *
+ * A fresh collect can land before ~/.claude/sessions reports the new turn, and
+ * without this the chip would blink off and on again — which is the same
+ * complaint as it never appearing. Short-lived on purpose: after the window the
+ * board goes back to reporting only what it can see.
+ */
+const handedOff = new Map();
+const HANDOFF_STICKY_MS = 120_000;
+
+function applyHandOffSticky(payload) {
+  if (handedOff.size === 0) return;
+  const now = Date.now();
+  for (const [id, at] of handedOff) if (now - at.at > HANDOFF_STICKY_MS) handedOff.delete(id);
+
+  for (const list of [payload.queue || [], payload.hidden || []]) {
+    for (const item of list) {
+      const recent = handedOff.get(item.id);
+      if (recent && !item.working) item.working = { checkout: recent.checkout, lastActivityAt: recent.at };
+    }
+  }
+}
+
+/** Paint everything from `current`. No fetching — safe to call synchronously. */
+function render() {
+  const p = current;
+  if (!p) return;
+  applyHandOffSticky(p);
+
+  // Dismissed cards are rendered only when explicitly revealed, so the count
+  // in the header is the single place they can be rediscovered.
+  const hidden = (p.hidden || []).map((h) => ({ ...h, dismissed: true }));
+  renderQueue(showHidden ? [...p.queue, ...hidden] : p.queue, p.workspaces);
+  $("hiddenslot").innerHTML = hidden.length
+    ? `<button class="hiddenpill" id="toggle-hidden">${hidden.length} dismissed${showHidden ? " ▾" : ""}</button>`
+    : "";
+  const toggle = $("toggle-hidden");
+  if (toggle) {
+    // Pure view state — re-render, never re-fetch.
+    toggle.addEventListener("click", () => { showHidden = !showHidden; render(); });
+  }
+  renderStreams(p.streams, p.workspaces);
+  renderTickets(p.snapshot.issues, p.streams);
+  renderBlocked(p.blocked || []);
+  renderMergeQueue(p.mergeQueue || []);
+  renderDrift(p.drift);
+  renderPorts(p.snapshot.portBlocks);
+
+  const health = p.snapshot.githubHealth;
+  if (health !== "ok" && !p.snapshot._healthNoted) {
+    p.snapshot._healthNoted = true;
+    (p.snapshot.errors ||= []).unshift({
+      source: "github",
+      message: health === "failed"
+        ? "PR data unavailable — PR columns, Blocked and drift are suppressed rather than shown as empty"
+        : "CI and review-thread state unavailable (GraphQL rate limited); PR list is still accurate",
+    });
+  }
+  const errs = p.snapshot.errors || [];
+  $("errslot").innerHTML = errs.length
+    ? `<span class="errpill" title="${esc(errs.map((e) => e.source + ": " + e.message).join("\n"))}">${errs.length} warning${errs.length > 1 ? "s" : ""}</span>`
+    : "";
+
+  const caps = Object.entries(p.capabilities || {}).filter(([, v]) => v).map(([k]) => k);
+  capsLabel = caps.length ? "actions: " + caps.join(",") : "report-only";
+  collectedAt = p.snapshot.collectedAt;
+  renderMeta();
+}
+
+async function load(fresh) {
+  // A manual click or a visibility change can land mid-collect; one at a time.
+  if (loading) return;
+  loading = true;
+  tick();
+  try {
+    const res = await fetch("/api/snapshot" + (fresh ? "?fresh=1" : ""));
+    current = await res.json();
+    render();
+  } catch (err) {
+    $("meta").textContent = "collector error";
+    $("errslot").innerHTML = `<span class="errpill">${esc(err.message)}</span>`;
+  } finally {
+    // Count from when the data actually landed, so a slow collect doesn't
+    // immediately trigger the next one.
+    loading = false;
+    nextAt = Date.now() + REFRESH_MS;
+    tick();
+  }
+}
+
+/**
+ * Move an item between the visible queue and the hidden list, in memory.
+ *
+ * The click repaints immediately from local state; the server call follows and
+ * is only consulted to roll back on failure. Waiting on the round trip made a
+ * one-card filter change feel like a page load.
+ */
+function moveLocally(id, toHidden) {
+  if (!current) return null;
+  const from = toHidden ? current.queue : current.hidden;
+  const to = toHidden ? current.hidden : current.queue;
+  const i = from.findIndex((x) => x.id === id);
+  if (i < 0) return null;
+  const [item] = from.splice(i, 1);
+  to.push(item);
+  // Restored items go back in rank order rather than to the bottom.
+  if (!toHidden) current.queue.sort((a, b) => b.score - a.score);
+  render();
+  return item;
+}
+
+/**
+ * Set (or restore) a row's wip chip in memory, and repaint.
+ *
+ * Same bargain as `moveLocally`: paint from local state immediately, let the
+ * server call follow, and use it only to correct or roll back. A hand-off takes a
+ * second or two — read the screen, focus cmux, type — and waiting for the next
+ * poll to admit anything had happened made the click feel ignored.
+ *
+ * Returns the previous value so a failure can put back exactly what was there.
+ * That matters: a refusal *because a session is busy* lands on a row that was
+ * already showing wip, and clearing it would be a lie in the other direction.
+ */
+function setWorkingLocally(id, working) {
+  if (!current) return undefined;
+  for (const list of [current.queue || [], current.hidden || []]) {
+    const item = list.find((x) => x.id === id);
+    if (!item) continue;
+    const before = item.working;
+    item.working = working || undefined;
+    render();
+    return before;
+  }
+  return undefined;
+}
+
+/** Hand-offs in flight, so a repaint mid-request cannot double-send one. */
+const handingOff = new Set();
+
+/**
+ * Read a JSON reply, or say why it wasn't one.
+ *
+ * The page is served from disk on every load but the routes live in the running
+ * process, so a reloaded dashboard can be newer than the server it is talking to.
+ * A button for a route that does not exist yet gets the plain-text 404 and
+ * `res.json()` reports `Unexpected token 'o'`, which explains nothing.
+ */
+/**
+ * POST a hand-off, and ask before parking anything lying around.
+ *
+ * A borrowed checkout may hold untracked files — eligible to borrow, since a branch
+ * switch cannot lose them, but not tidy: the first borrow left a stray experiment
+ * script in repo-green while an agent worked there. The server refuses to guess:
+ * it replies `needsStash` and does nothing until this comes back with `stash: true`.
+ *
+ * Saying no means no session at all. Never a session over the files.
+ */
+async function postHandOff(path, body) {
+  const send = (extra) =>
+    fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, ...extra }),
+    }).then(readJson);
+
+  const first = await send({});
+  if (!first.needsStash) return first;
+
+  const s = first.needsStash;
+  const list = s.files.map((f) => `  ${f}`).join("\n");
+  const ok = confirm(
+    `${s.checkout} has ${s.count} uncommitted file(s)` +
+      (s.untracked ? ` (${s.untracked} untracked)` : "") +
+      `:\n\n${list}${s.count > s.files.length ? "\n  …" : ""}\n\n` +
+      `Stash them and open the session?\n\n` +
+      `${s.command}\n\nRecover them later with: git stash pop`,
+  );
+  if (!ok) return { ok: false, error: "left alone — nothing was stashed or opened" };
+  return send({ stash: true });
+}
+
+async function readJson(res) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    if (res.status === 404) {
+      throw new Error("this server is running older code — restart yannick");
+    }
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 80)}`);
+  }
+}
+
+/**
+ * The four hand-offs, in one table: where to post, what to say afterwards.
+ *
+ * `mode` is only meaningful for the ticket endpoint, which serves both buttons;
+ * the others infer everything from the row.
+ */
+const HAND_OFF = {
+  conflicts: { path: "/api/fix-conflicts", what: "resolve the conflicts" },
+  comments: { path: "/api/resolve-comments", what: "work the review threads" },
+  review: { path: "/api/review-pr", what: "read the PR and report back" },
+  plan: { path: "/api/start-ticket", mode: "plan", what: "plan the work" },
+  auto: { path: "/api/start-ticket", mode: "auto", what: "do the work" },
+};
+
+async function post(path, id, undo) {
+  try {
+    const res = await fetch(path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    const out = await res.json();
+    if (!out.ok) {
+      undo?.();
+      toast(out.error || "failed");
+    }
+  } catch (err) {
+    undo?.();
+    toast(err.message);
+  }
+}
+
+document.addEventListener("click", async (e) => {
+  const d = e.target.closest("[data-dismiss]");
+  if (d) {
+    const id = d.dataset.dismiss;
+    if (moveLocally(id, true)) {
+      toast("Dismissed — undo from the header");
+      void post("/api/dismiss", id, () => moveLocally(id, false));
+    }
+    return;
+  }
+  const u = e.target.closest("[data-undismiss]");
+  if (u) {
+    const id = u.dataset.undismiss;
+    if (moveLocally(id, false)) {
+      toast("Restored");
+      void post("/api/undismiss", id, () => moveLocally(id, true));
+    }
+    return;
+  }
+  // Every hand-off button: open a terminal somewhere sane, or reuse the session
+  // already there, and type a task for Claude. Same shape, so same path.
+  const nt = e.target.closest("[data-new-task]");
+  if (nt) {
+    nt.disabled = true;
+    toast("Opening a fresh session on main…");
+    try {
+      const out = await postHandOff("/api/new-task", {});
+      if (out.ok) {
+        toast(`${out.checkout}: on main, Claude ready in auto mode`);
+        // The new session shows up in Streams once the collector sees it.
+        setTimeout(() => load(true), 8000);
+      } else {
+        if (out.command) await navigator.clipboard?.writeText(out.command).catch(() => {});
+        toast(`${out.error}${out.command ? " — command copied" : ""}`);
+      }
+    } catch (err) { toast(err.message); }
+    nt.disabled = false;
+    return;
+  }
+  const ex = e.target.closest("[data-expand]");
+  if (ex) {
+    const id = ex.dataset.expand;
+    if (expanded.has(id)) expanded.delete(id);
+    else expanded.add(id);
+    render();
+    return;
+  }
+  const ho = e.target.closest("[data-hand-off]");
+  if (ho) {
+    const kind = ho.dataset.handOff;
+    const id = ho.dataset.id;
+    // Set when the click came from one PR's line inside a grouped row.
+    const onePr = ho.dataset.pr ? Number(ho.dataset.pr) : undefined;
+    // The repaint below replaces this button, so re-entry has to be blocked by
+    // key rather than by disabling the element. Per-PR lines get their own key:
+    // handing off #45702 should not lock #45703's button.
+    const key = onePr ? `${id}#${onePr}` : id;
+    if (handingOff.has(key)) return;
+    handingOff.add(key);
+
+    // Spin now, from what the row already knows. The response replaces the guess
+    // with the checkout it actually used.
+    const row = [...(current?.queue || []), ...(current?.hidden || [])].find((x) => x.id === id);
+    const guess = row?.checkoutPath?.split("/").pop() || row?.branch || "a checkout";
+    const before = setWorkingLocally(id, { checkout: guess, lastActivityAt: Date.now() });
+
+    toast("Handing it to Claude…");
+    try {
+      const out = await postHandOff(HAND_OFF[kind].path, {
+        id, mode: HAND_OFF[kind].mode, pr: onePr,
+      });
+      if (out.ok) {
+        // Replace the guess with the checkout it actually used, then confirm
+        // against reality sooner than the next tick would — the session index
+        // takes a moment to show the new turn.
+        handedOff.set(id, { checkout: out.checkout, at: Date.now() });
+        setWorkingLocally(id, { checkout: out.checkout, lastActivityAt: Date.now() });
+        setTimeout(() => load(true), 8000);
+        // Say which of the two happened: continuing an open session and starting
+        // a new one look identical from here otherwise.
+        const what = onePr ? `work #${onePr}'s review threads` : HAND_OFF[kind].what;
+        const how = out.mode === "resumed"
+          ? "continued the open session, asking it to"
+          : out.switched
+            ? "switching branch, then asking Claude to"
+            : "asked Claude to";
+        toast(`${out.checkout}: ${how} ${what}`);
+      } else {
+        setWorkingLocally(id, before);
+        // Hand back the command rather than leaving them stuck. A refusal because
+        // the branch is live is not a failure — it is the answer.
+        if (out.command) await navigator.clipboard?.writeText(out.command).catch(() => {});
+        toast(`${out.error}${out.command ? " — command copied" : ""}`);
+      }
+    } catch (err) {
+      setWorkingLocally(id, before);
+      toast(err.message);
+    } finally {
+      handingOff.delete(key);
+    }
+    return;
+  }
+  const j = e.target.closest("[data-jump]");
+  if (j) { await jump(j.dataset.jump, current?.workspaces || {}); return; }
+  const c = e.target.closest("[data-copy]");
+  if (c) {
+    await navigator.clipboard?.writeText(c.dataset.copy).catch(() => {});
+    toast("Copied " + c.dataset.copy);
+  }
+});
+
+const ticketsPanel = $("tickets-panel");
+ticketsPanel.open = localStorage.getItem("orch.tickets") === "open";
+ticketsPanel.addEventListener("toggle", () => {
+  localStorage.setItem("orch.tickets", ticketsPanel.open ? "open" : "closed");
+});
+
+/**
+ * Auto-refresh on a fixed cadence.
+ *
+ * The tick always asks the server for fresh data rather than letting the
+ * response come from its 60s cache, so the "Xs ago" in the header is honest
+ * about when the data was actually collected.
+ */
+const REFRESH_MS = 60_000;
+let nextAt = Date.now() + REFRESH_MS;
+
+/** m:ss, floored at zero. */
+function fmt(ms) {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function tick() {
+  const btn = $("refresh");
+
+  // Spinning icon = collecting now; countdown = when it will collect next.
+  btn.classList.toggle("loading", loading);
+  btn.title = loading ? "Refreshing…" : "Refresh now (r)";
+
+  if (loading) {
+    // A countdown is meaningless mid-collect, and the spinner already says
+    // what is happening.
+    $("countdown").textContent = "";
+    return;
+  }
+
+  // Don't burn a multi-second collection on a tab nobody is looking at; the
+  // timer holds and resumes when it comes back.
+  if (document.hidden) {
+    $("countdown").textContent = "paused";
+    nextAt = Date.now() + REFRESH_MS;
+    return;
+  }
+
+  const left = nextAt - Date.now();
+  $("countdown").textContent = fmt(left);
+  renderMeta();
+  if (left <= 0) load(true);
+}
+
+document.addEventListener("visibilitychange", () => {
+  // Coming back to a stale tab should show current data immediately.
+  if (!document.hidden) load(true);
+});
+
+$("refresh").addEventListener("click", () => load(true));
+addEventListener("keydown", (e) => {
+  if (e.key === "r" && !e.metaKey && !e.ctrlKey && !e.altKey) load(true);
+});
+
+load(true);
+setInterval(tick, 250);
+</script>
+</body>
+</html>

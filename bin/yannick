@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Start/stop Yannick.
+#
+# Keeps a pidfile and a log under ~/.yannick so the server can outlive the
+# terminal that launched it — the dashboard is meant to sit pinned in a tab, and
+# a process tied to one shell dies the moment that shell does.
+set -euo pipefail
+
+# Walk the symlink chain first: this script is meant to be reached through a
+# link on PATH, and BASH_SOURCE points at the link rather than the file — so a
+# plain dirname lands in the bin dir's parent instead of the repo.
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  LINK="$(readlink "$SELF")"
+  case "$LINK" in
+    /*) SELF="$LINK" ;;
+    *)  SELF="$(dirname "$SELF")/$LINK" ;;
+  esac
+done
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# State lives outside the repo: the Linear key, dismissals, the narration cache,
+# this pidfile and log. `YANNICK_HOME` moves it; an existing ~/.rogo-orch still wins
+# so an upgrade does not orphan a key. Keep in step with CONFIG_DIR in src/config.ts.
+if [ -n "${YANNICK_HOME:-}" ]; then
+  STATE="$YANNICK_HOME"
+elif [ -d "${HOME}/.rogo-orch" ]; then
+  STATE="${HOME}/.rogo-orch"
+else
+  STATE="${HOME}/.yannick"
+fi
+PIDFILE="${STATE}/server.pid"
+LOG="${STATE}/server.log"
+ENVFILE="${STATE}/env"
+# YANNICK_PORT, with the old name still honoured for anything already set.
+PORT="${YANNICK_PORT:-${ROGO_ORCH_PORT:-7777}}"
+URL="http://127.0.0.1:${PORT}"
+
+mkdir -p "$STATE"
+
+# Secrets live in $STATE/env (chmod 600), never in the repo and never in a
+# launchd plist. An already-exported value in the shell still wins.
+load_env() {
+  if [ -f "$ENVFILE" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$ENVFILE"
+    set +a
+  fi
+}
+
+running_pid() {
+  # Trust the pidfile only if that pid is alive AND is actually our server —
+  # pids get recycled.
+  if [ -f "$PIDFILE" ]; then
+    local pid
+    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
+       ps -p "$pid" -o command= 2>/dev/null | grep -q "src/server.ts"; then
+      echo "$pid"
+      return 0
+    fi
+    rm -f "$PIDFILE"
+  fi
+  # Fall back to whoever holds the port, so a server started by hand is still
+  # manageable instead of blocking the port invisibly.
+  #
+  # `|| true` matters: lsof exits non-zero when nothing is listening, and under
+  # `set -e` that aborts the caller mid-assignment.
+  lsof -ti ":${PORT}" -sTCP:LISTEN 2>/dev/null | head -1 || true
+}
+
+cmd_start() {
+  local pid; pid="$(running_pid || true)"
+  if [ -n "$pid" ]; then
+    echo "already running (pid $pid) — $URL"
+    return 0
+  fi
+
+  load_env
+  if [ -z "${LINEAR_API_KEY:-}" ]; then
+    echo "warning: LINEAR_API_KEY not set; tickets will be unavailable." >&2
+    echo "         put it in $ENVFILE as LINEAR_API_KEY=lin_api_..." >&2
+  fi
+
+  cd "$REPO"
+  nohup bun run src/server.ts >>"$LOG" 2>&1 &
+  echo $! >"$PIDFILE"
+
+  for _ in $(seq 1 40); do
+    if curl -sf -o /dev/null --max-time 90 "${URL}/api/snapshot"; then
+      echo "started (pid $(cat "$PIDFILE")) — $URL"
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "started but not answering yet; check: yannick logs" >&2
+}
+
+cmd_stop() {
+  local pid; pid="$(running_pid || true)"
+  if [ -z "$pid" ]; then
+    echo "not running"
+    rm -f "$PIDFILE"
+    return 0
+  fi
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  # Only escalate if it ignored SIGTERM.
+  kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+  rm -f "$PIDFILE"
+  echo "stopped (pid $pid)"
+}
+
+cmd_status() {
+  local pid; pid="$(running_pid || true)"
+  if [ -z "$pid" ]; then
+    echo "stopped"
+    return 1
+  fi
+  echo "running  pid $pid  $URL"
+  # Note: inside single quotes a double quote is literal, so this python needs
+  # no escaping — backslash-escaping them here made python choke and the status
+  # always read "(not answering)".
+  curl -sf --max-time 90 "${URL}/api/snapshot" |
+    python3 -c '
+import json, sys
+p = json.load(sys.stdin)
+s = p["snapshot"]
+print("  next %d  blocked %d  merge-queue %d  tickets %d"
+      % (len(p["queue"]), len(p["blocked"]), len(p["mergeQueue"]), len(s["issues"])))
+line = "  github %s" % s["githubHealth"]
+if s["errors"]:
+    line += "  (%d warning%s)" % (len(s["errors"]), "" if len(s["errors"]) == 1 else "s")
+print(line)
+top = p["queue"][0] if p["queue"] else None
+if top:
+    print("  next up: [%d] %s" % (top["rank"], top["headline"]))
+' 2>/dev/null || echo "  (not answering)"
+}
+
+case "${1:-queue}" in
+  queue)   load_env; cd "$REPO"; shift; exec bun run src/cli.ts "$@" ;;
+  start)   cmd_start ;;
+  stop)    cmd_stop ;;
+  restart) cmd_stop; cmd_start ;;
+  status)  cmd_status ;;
+  logs)    tail -f "$LOG" ;;
+  open)    open "$URL" ;;
+  help|-h|--help)
+    cat <<EOF
+Yannick — what to work on next
+
+  yannick             the queue, in the terminal
+  yannick start      run the server in the background
+  yannick stop       stop it
+  yannick restart    stop then start (use after code changes)
+  yannick status     is it up, and what does it see
+  yannick logs       follow the log
+  yannick open       open the dashboard
+
+Anything else goes to the queue CLI: \`yannick why <id>\`, \`yannick blocked\`,
+\`yannick prs\`, \`yannick tickets\`. Run \`yannick queue --help\` for all of it.
+
+State lives in $STATE (pid, log, dismissals, narration cache).
+Put LINEAR_API_KEY in $STATE/env to have it picked up automatically.
+EOF
+    exit 0 ;;
+  *)
+    # One command, not two. Everything the supervisor does not own is a queue
+    # question, so it goes to the CLI with the env already loaded.
+    load_env
+    cd "$REPO"
+    exec bun run src/cli.ts "$@" ;;
+esac
