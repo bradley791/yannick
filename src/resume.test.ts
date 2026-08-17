@@ -16,7 +16,8 @@ const ORANGE = "~/source/repo-orange";
 const checkout = (over: Partial<Checkout> = {}): Checkout => ({
   path: ORANGE,
   name: "repo-orange",
-  color: "orange",
+  orca: null,
+  gitKnown: true,
   branch: BRANCH,
   dirtyCount: 0,
   untrackedCount: 0,
@@ -86,6 +87,7 @@ const snap = (over: Partial<Snapshot> = {}): Snapshot => ({
   linkedPrStates: {},
   requiredChecks: [],
   githubHealth: "ok",
+  orcaReachable: true,
   viewer: "me",
   linearUser: "bradley",
   errors: [],

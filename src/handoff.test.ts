@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { claudeIsWaiting, permissionModeOf } from "./cmux.ts";
+import { claudeIsWaiting, permissionModeOf } from "./terminal.ts";
 import {
   commentsTask,
   conflictTask,
@@ -38,6 +38,49 @@ dev@laptop repo-blue % git status
 On branch dev/abc-572-enforce-org-model-blocks
 nothing to commit, working tree clean
 dev@laptop repo-blue %
+`;
+
+/**
+ * The same busy session on Claude v2.1.224, captured from `orca terminal read`.
+ *
+ * Note what is NOT here: "esc to interrupt". The interrupt hint left the footer,
+ * and the only remaining sign of a turn in flight is the spinner's elapsed timer.
+ * Before `isBusy` learned that shape, this screen read as **ready** — the exact
+ * false positive `claudeIsWaiting` exists to prevent.
+ */
+const BUSY_CURRENT = `
+⏺ Searching for 2 patterns, reading 5 files, running 7 shell commands · 2s…
+  ⎿  src/handoffs.ts
+✽ Quantumizing… (1m 43s · ↓ 5.1k tokens)
+${RULE}
+❯
+${RULE}
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents
+`;
+
+/**
+ * Manual mode, captured from `orca terminal read` after a shift+tab cycle.
+ *
+ * Its footer carries neither "shift+tab to cycle" nor "? for shortcuts" — just the
+ * bare banner — so before it was recognised this read as no Claude on screen at
+ * all, and a session sitting in it could never be resumed in place.
+ */
+const MANUAL = `
+${RULE}
+❯
+${RULE}
+  ⏸ manual mode on · ← 2 agents
+`;
+
+/** An idle Orca-hosted session, to show the parsers do not care whose screen it is. */
+const IDLE_ORCA = `
+ ▐▛███▜▌   Claude Code v2.1.224
+▝▜█████▛▘  Opus 5 (1M context) · Claude Enterprise
+  ▘▘ ▝▝    ~/orca/workspaces/repo/dev-work
+${RULE}
+❯
+${RULE}
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents
 `;
 
 describe("only a Claude session at its prompt is handed a task", () => {
@@ -102,6 +145,32 @@ describe("the mode is read off Claude's own footer", () => {
     expect(permissionModeOf(null)).toBeNull();
     // Busy is a mode we can still read — it is the sending that has to wait.
     expect(permissionModeOf(BUSY)).toBe("auto");
+  });
+});
+
+describe("the parsers track Claude's footer, which moves", () => {
+  test("a turn in flight is busy even with no interrupt hint on screen", () => {
+    // The regression that motivated `isBusy`'s second arm: v2.1.224 dropped
+    // "esc to interrupt", and this screen read as ready while an agent worked.
+    expect(claudeIsWaiting(BUSY_CURRENT)).toBe(false);
+    // Still readable as a mode — it is the sending that has to wait, not the read.
+    expect(permissionModeOf(BUSY_CURRENT)).toBe("auto");
+  });
+
+  test("manual mode is a mode, not an absent Claude", () => {
+    expect(claudeIsWaiting(MANUAL)).toBe(true);
+    expect(permissionModeOf(MANUAL)).toBe("manual");
+  });
+
+  test("the same parsers read a screen that came from Orca", () => {
+    // Whose terminal it was is not a property of Claude's output.
+    expect(claudeIsWaiting(IDLE_ORCA)).toBe(true);
+    expect(permissionModeOf(IDLE_ORCA)).toBe("auto");
+  });
+
+  test("an elapsed timer alone does not make a shell look like Claude", () => {
+    // isBusy is only consulted once a Claude footer is present.
+    expect(claudeIsWaiting(`${SHELL}\nbuilt… (3s)`)).toBe(false);
   });
 });
 

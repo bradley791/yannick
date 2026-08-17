@@ -5,7 +5,7 @@ import type {
   PullRequest,
   SessionStatus,
 } from "./types.ts";
-import type { Stream } from "./join.ts";
+import { checkoutLabel, type Stream } from "./join.ts";
 import { blockedLabel, type BlockedItem } from "./blocked.ts";
 import type { Attention, CtaVerb, Urgency } from "./cta/types.ts";
 
@@ -119,7 +119,9 @@ export function renderStreams(streams: Stream[], orphans: ClaudeSession[]): stri
     const flags: string[] = [];
 
     return {
-      name: checkout.name,
+      // Orca's label, not the directory: a worktree basename is the branch slug,
+      // and a 66-character one would set this column's width for every row.
+      name: truncate(checkoutLabel(checkout), 24),
       ticket: ticket ?? dim("—"),
       branch: truncate(checkout.branch ?? "detached", 40),
       status: session ? statusChip(session.status) : dim("no session"),

@@ -19,7 +19,8 @@ const BLUE = "~/source/repo-blue";
 const checkout = (path: string, branch: string | null): Checkout => ({
   path,
   name: path.split("/").pop()!,
-  color: null,
+  orca: null,
+  gitKnown: true,
   branch,
   dirtyCount: 10,
   untrackedCount: 0,

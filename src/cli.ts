@@ -63,6 +63,21 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  // Checkouts come from Orca, so without it the queue is UNKNOWN rather than
+  // empty — and every rule below reasons over checkouts. Printing an empty queue
+  // would read as "nothing to do"; worse, `unstartedIssues` would offer every
+  // in-flight ticket as unstarted work. Stop before any of them run.
+  //
+  // `--json` above is deliberately still served: the raw snapshot is for
+  // debugging exactly this, and it carries `orcaReachable` to explain itself.
+  if (!snapshot.orcaReachable) {
+    process.stderr.write(
+      "Orca is not answering, so the checkout list is unknown.\n" +
+        "Nothing is shown rather than shown as empty — start Orca with `orca open`.\n",
+    );
+    return 1;
+  }
+
   const streams = buildStreams(snapshot);
 
   switch (cmd) {

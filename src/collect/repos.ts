@@ -1,30 +1,26 @@
 import { readdir } from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { EXTRA_CHECKOUTS, LOCAL_SUFFIXES, SOURCE_ROOT } from "../config.ts";
+import { listRepos, worktreeMetadata } from "../orcacli.ts";
 import { run, runOut } from "../sh.ts";
-import type { Checkout, PortBlock, PortListener, SourceError } from "../types.ts";
+import type {
+  Checkout,
+  OrcaWorktree,
+  PortBlock,
+  PortListener,
+  SourceError,
+} from "../types.ts";
 
 /**
- * Where the clones live. `~/source` by default, `YANNICK_SOURCE_ROOT` to move it.
+ * Both of these now live in `config.ts`, re-exported here so existing callers keep
+ * working.
  *
- * An absolute path with a username in it was the one thing here that could not
- * possibly work on someone else's machine.
+ * They moved because the *scrubber* needs them, and a scrubber importing from a
+ * collector was backwards: the egress rule has nothing to do with discovery, and
+ * `scrub.ts` reaching in here coupled them for no reason.
  */
-export const SOURCE_ROOT = process.env.YANNICK_SOURCE_ROOT ?? join(homedir(), "source");
-
-/**
- * Suffixes that mark parallel clones of one repo — `<repo>-blue`, `-red`, …
- *
- * A local convention, so it is configurable: `YANNICK_CHECKOUT_SUFFIXES=a,b,c`.
- * LOCAL DISPLAY ONLY — see `scrubOutbound()`; these must never reach Graphite,
- * GitHub, or Linear.
- */
-export const CHECKOUT_COLORS = (
-  process.env.YANNICK_CHECKOUT_SUFFIXES ?? "blue,red,orange,purple,green"
-)
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean);
+export { SOURCE_ROOT };
+export const CHECKOUT_COLORS = LOCAL_SUFFIXES;
 
 /**
  * One dev instance's ports are these plus index*100. A block whose ports resolve
@@ -41,39 +37,116 @@ const PORT_BASES = (process.env.YANNICK_PORT_BASES ?? "")
 const MAX_INSTANCE_INDEX = Number(process.env.YANNICK_INSTANCES ?? 19);
 
 /**
- * Discover every git checkout under the source root. Deliberately not a fixed
- * list — a new `<repo>-<colour>` clone should appear without a code change.
+ * Directories that can *own a port* without being in the queue.
+ *
+ * Retiring the parallel clones from discovery had a consequence that is easy to
+ * miss: a dev server still running in `~/source/<repo>-blue` stops resolving to any
+ * checkout, and `resolvePortOwnership` reads an unattributable listener as "not
+ * evidence of contention". So a block spanning one live worktree and one leftover
+ * clone collapses to a single owner and the PORT_CONFLICT row **disappears** —
+ * during exactly the window when a leftover instance is most likely.
+ *
+ * A shallow readdir, no git calls, no `Checkout` objects: these are paths for
+ * attribution only. They are deliberately *not* queue members.
  */
-export async function collectCheckouts(
-  root = SOURCE_ROOT,
-): Promise<{ checkouts: Checkout[]; errors: SourceError[] }> {
-  const errors: SourceError[] = [];
-  let entries: string[];
+export async function attributionRoots(root = SOURCE_ROOT): Promise<string[]> {
   try {
-    entries = await readdir(root);
-  } catch (err) {
+    return (await readdir(root)).filter((e) => !e.startsWith(".")).map((e) => join(root, e));
+  } catch {
+    // No source root is normal on a machine that only ever used worktrees.
+    return [];
+  }
+}
+
+/**
+ * Every worktree of every repo Orca has been told about.
+ *
+ * Two sources, deliberately split by what each is actually authoritative for:
+ *
+ *  - **git decides what exists.** `git worktree list` cannot hide one. Orca's own
+ *    `worktree list` can and does: it returns only the worktrees *it* created, so a
+ *    `git worktree add` you typed yourself is filtered out — silently, which would
+ *    have meant uncommitted work in it never reaching the queue. Rule 4 says nothing
+ *    hides work, so existence comes from git.
+ *  - **Orca decides what it means.** displayName, the linked Linear issue, board
+ *    status. `Checkout.orca` is null when git found a tree Orca has no record of.
+ *
+ * `orcaReachable: false` means the *repo list itself* is unknown — not that there
+ * are no checkouts. Callers must not read an empty list as "nothing is checked out".
+ */
+export async function collectCheckouts(): Promise<{
+  checkouts: Checkout[];
+  orcaReachable: boolean;
+  errors: SourceError[];
+}> {
+  const errors: SourceError[] = [];
+
+  const repos = await listRepos();
+  if (repos === null) {
     return {
       checkouts: [],
-      errors: [{ source: "source root", message: msg(err) }],
+      orcaReachable: false,
+      errors: [
+        {
+          source: "orca",
+          message: "could not list repos — is Orca running? (`orca status`)",
+        },
+      ],
     };
   }
 
-  const candidates = entries.filter((e) => !e.startsWith("."));
+  // Metadata is best-effort: a checkout with no Orca record is a supported state,
+  // so this failing degrades labels rather than hiding a tree.
+  const metadata = (await worktreeMetadata()) ?? new Map();
+
+  const paths = new Set<string>();
+  for (const repo of repos) {
+    for (const path of await worktreePaths(repo.path, errors)) paths.add(path);
+  }
+  for (const extra of EXTRA_CHECKOUTS) paths.add(extra);
+
   const checkouts = await Promise.all(
-    candidates.map((name) => inspectCheckout(join(root, name), errors)),
+    [...paths].map((path) => inspectCheckout(path, errors, metadata.get(path) ?? null)),
   );
 
   return {
     checkouts: checkouts
       .filter((c): c is Checkout => c !== null)
-      .sort((a, b) => a.name.localeCompare(b.name)),
+      // Path, not name: worktree basenames collide across repos.
+      .sort((a, b) => a.path.localeCompare(b.path)),
+    orcaReachable: true,
     errors,
   };
+}
+
+/**
+ * The worktree paths of one repo, from git's own porcelain.
+ *
+ * Records are blank-line separated and start with `worktree <abs path>`; that first
+ * line is all this needs, because `inspectCheckout` re-reads branch and HEAD from
+ * the tree itself. Orca's copies of those are a cache, and the user switches
+ * branches inside a worktree by hand.
+ */
+async function worktreePaths(repoPath: string, errors: SourceError[]): Promise<string[]> {
+  const r = await run(["git", "-C", repoPath, "worktree", "list", "--porcelain"]);
+  if (!r.ok) {
+    errors.push({
+      source: `git worktree list ${basename(repoPath)}`,
+      message: r.stderr.trim().slice(0, 200) || "failed",
+    });
+    return [];
+  }
+  return r.stdout
+    .split("\n")
+    .filter((l) => l.startsWith("worktree "))
+    .map((l) => l.slice("worktree ".length).trim())
+    .filter(Boolean);
 }
 
 async function inspectCheckout(
   path: string,
   errors: SourceError[],
+  orca: OrcaWorktree | null,
 ): Promise<Checkout | null> {
   // Cheapest possible "is this a git repo" probe; also rules out plain dirs
   // like a bare worktree directory without a stat dance.
@@ -102,17 +175,19 @@ async function inspectCheckout(
     .filter((l) => l.trim().length > 0)
     .map((l) => ({ code: l.slice(0, 2), file: l.slice(3).trim() }));
 
-  const name = basename(path);
   return {
     path,
-    name,
-    color: CHECKOUT_COLORS.find((c) => name.endsWith(`-${c}`)) ?? null,
+    name: basename(path),
+    orca,
     // A detached HEAD yields an empty string here; report it as null.
     branch: branch || null,
     dirtyCount: entries.length,
     untrackedCount: entries.filter((e) => e.code === "??").length,
     dirtyFiles: entries.map((e) => e.file),
     unpushed: ahead === null ? -1 : (Number(ahead) ?? -1),
+    // `status` failing means the counts above are made up, not measured. `ahead`
+    // being null is different — no upstream is a real answer, already encoded as -1.
+    gitKnown: porcelain.ok,
     repo: remote ? normalizeRemote(remote) : null,
     headSha,
   };

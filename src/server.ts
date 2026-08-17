@@ -1,17 +1,12 @@
 import { join } from "node:path";
-import { buildStreams, collectSnapshot, orphanSessions } from "./join.ts";
+import { buildStreams, checkoutLabel, collectSnapshot, orphanSessions } from "./join.ts";
 import { actionablePrNumbers, deriveAttention } from "./cta/rules.ts";
 import { applyCachedNarration, warmNarration } from "./cta/narrate.ts";
 import { findDrift } from "./reconcile.ts";
 import { findBlocked } from "./blocked.ts";
 import { findMergeQueue } from "./mergequeue.ts";
 // Only the terminal seam is imported here; nothing above it knows what a cmux is.
-import {
-  claudeIsWaiting,
-  ensureAutoMode,
-  fitsInCommand,
-  terminal,
-} from "./terminal.ts";
+import { claudeIsWaiting, fitsInCommand, permissionModeOf, terminal } from "./terminal.ts";
 import {
   commentsTask,
   conflictTask,
@@ -56,8 +51,14 @@ export interface Payload {
   blocked: ReturnType<typeof findBlocked>;
   mergeQueue: ReturnType<typeof findMergeQueue>;
   orphans: ReturnType<typeof orphanSessions>;
-  /** checkout path -> cmux workspace ref, for the jump button. */
+  /** checkout path -> terminal ref, for the jump button. */
   workspaces: Record<string, string>;
+  /**
+   * Which driver answered. The UI used to say "cmux" in five places; with a second
+   * real driver those labels were simply wrong half the time, and the honest fix is
+   * to name whichever one is actually running.
+   */
+  terminal: string;
   capabilities: Record<string, boolean>;
 }
 
@@ -101,9 +102,39 @@ async function repartitionCache(): Promise<void> {
   cache.payload = { ...cache.payload, queue: visible, hidden };
 }
 
+/**
+ * Nothing at all, because the checkout list is unknown.
+ *
+ * A hard stop rather than a degraded render, and the reason is specific: with no
+ * checkouts, `unstartedIssues` cannot see what is already started and offers every
+ * in-flight ticket as fresh work. Rendering "0 rows" would be a confident lie about
+ * an empty queue; rendering half a queue would be worse, because the half that is
+ * missing is the half that says you are already busy.
+ */
+function unavailable(snapshot: Snapshot, config: Awaited<ReturnType<typeof loadConfig>>): Payload {
+  return {
+    snapshot,
+    streams: [],
+    queue: [],
+    hidden: [],
+    drift: [],
+    blocked: [],
+    mergeQueue: [],
+    orphans: [],
+    workspaces: {},
+    // Nothing was asked of a terminal, so nothing can be claimed about one.
+    terminal: "unknown",
+    capabilities: config.capabilities as unknown as Record<string, boolean>,
+  };
+}
+
 async function build(): Promise<{ payload: Payload; items: Attention[] }> {
   const config = await loadConfig();
   const snapshot = await collectSnapshot();
+  // Before any rule runs: every one of them reasons over checkouts, and a rule that
+  // has to remember to check a health flag is a rule that will one day forget.
+  if (!snapshot.orcaReachable) return { payload: unavailable(snapshot, config), items: [] };
+
   const streams = buildStreams(snapshot);
   // Read before deriving: cmux's workspace titles are one of the two ways a row
   // for brand-new work can be tied to the agent doing it.
@@ -143,6 +174,7 @@ async function build(): Promise<{ payload: Payload; items: Attention[] }> {
       mergeQueue: findMergeQueue(snapshot),
       orphans: orphanSessions(snapshot),
       workspaces,
+      terminal: term.name,
       capabilities: config.capabilities as unknown as Record<string, boolean>,
     },
     items: withNarration,
@@ -199,7 +231,7 @@ const server = Bun.serve({
       if (!ref) {
         return json({
           ok: false,
-          error: "no cmux workspace for that checkout",
+          error: `no ${(await terminal()).name} window for that checkout`,
           fallback: `cd ${body.checkout}`,
         });
       }
@@ -496,7 +528,7 @@ const server = Bun.serve({
       // No row to key it to, so the clone itself is the key: enough to stop a
       // second click landing a second agent in the same tree.
       if (opened.ok) recordHandOff(`new-task:${target.checkout.path}`, target.checkout.path);
-      return json({ ...opened, checkout: target.checkout.name, command });
+      return json({ ...opened, checkout: checkoutLabel(target.checkout), command });
     }
 
     // Every mutation lands here, and every one is refused until explicitly
@@ -543,7 +575,7 @@ function stashGate(
     ask: {
       ok: false,
       needsStash: {
-        checkout: checkout.name,
+        checkout: checkoutLabel(checkout),
         count: checkout.dirtyCount,
         untracked: checkout.untrackedCount,
         files: checkout.dirtyFiles.slice(0, 8),
@@ -602,7 +634,7 @@ async function handOffToClaude(opts: {
   const term = await terminal();
   let switchTo = opts.switchTo;
   const mode = opts.permissionMode ?? "auto";
-  const checkout = target.checkout.name;
+  const checkout = checkoutLabel(target.checkout);
   const session = target.session;
   // Only a *borrow* asks about loose files. Working in place on the branch the row
   // is about is the opposite case: those files are probably the work.
@@ -612,12 +644,13 @@ async function handOffToClaude(opts: {
     if (gate.prefix) switchTo = `${gate.prefix} && ${switchTo}`;
   }
 
-  // The prompt travels in a file, not in the command: cmux delivers only 1024
-  // bytes of `--command` and drops the Enter with the overflow, which left the
-  // task sitting unrun on the shell's input line, mid-quote.
+  // The prompt travels in a file, not in the command: every driver has a ceiling
+  // past which it delivers a truncated line and drops the Enter, leaving the task
+  // sitting unrun on the shell's input line, mid-quote. cmux's is 1024 and Orca's
+  // is 16384, both measured — so the question is asked of the driver, not assumed.
   const taskPath = await writeHandOffFile(opts.itemId, "task", opts.task(false));
   let command = handOffCommand({ switchTo, permissionMode: mode, taskPath });
-  if (!fitsInCommand(command)) {
+  if (!fitsInCommand(command, term)) {
     // Only reachable with an absurdly long branch name, but a fragment must never
     // be typed, so the whole line moves to a script and the terminal runs that.
     const scriptPath = await writeHandOffFile(opts.itemId, "sh", `${command}\n`);
@@ -631,13 +664,18 @@ async function handOffToClaude(opts: {
   // Never for plan mode: a plan wants a clean head, not whatever an existing
   // session has been thinking about.
   if (mode === "auto" && !switchTo && workspaceRef && !sessionIsActive(session)) {
-    if (claudeIsWaiting(await term.screen(workspaceRef))) {
+    // One read, two questions. `ensureAutoMode` used to re-read the same screen
+    // immediately; asking here also makes "is it already auto" driver-independent
+    // code using a driver-independent parser.
+    const screen = await term.screen(workspaceRef);
+    if (claudeIsWaiting(screen)) {
       // Select first, so the workspace is in front when the text lands in it.
       await term.focus(workspaceRef);
       // Only hand it the task once it will actually run it unattended. If the
       // mode cannot be set, fall through to a session that starts in auto mode.
-      const auto = await ensureAutoMode(workspaceRef);
-      if (auto.ok) {
+      const auto =
+        permissionModeOf(screen) === "auto" || (await term.ensureAutoMode(workspaceRef)).ok;
+      if (auto) {
         const sent = await term.send(workspaceRef, opts.task(true));
         if (sent.ok) {
           recordHandOff(opts.itemId, target.checkout.path);

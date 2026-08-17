@@ -1,13 +1,23 @@
+import { claudeIsWaiting, permissionModeOf } from "./screen.ts";
 import {
-  claudeIsWaiting,
-  ensureAutoMode,
+  available as orcaAvailable,
+  ensureAutoMode as orcaEnsureAutoMode,
+  focusTerminal,
+  listTerminals,
+  openTerminal as orcaOpenTerminal,
+  readScreen as orcaReadScreen,
+  sendToTerminal,
+  COMMAND_LIMIT as ORCA_COMMAND_LIMIT,
+} from "./orca.ts";
+import {
+  ensureAutoMode as cmuxEnsureAutoMode,
   findWorkspaceFor,
   listWorkspaces,
   openTerminal,
   readScreen,
   selectWorkspace,
   sendToWorkspace,
-  fitsInCommand,
+  COMMAND_LIMIT as CMUX_COMMAND_LIMIT,
   type CmuxWorkspace,
 } from "./cmux.ts";
 import { runOut } from "./sh.ts";
@@ -57,6 +67,48 @@ export interface TerminalDriver {
 
   /** What a window currently shows, for deciding whether it is safe to type into. */
   screen(ref: string, lines?: number): Promise<string | null>;
+
+  /**
+   * How many bytes of `open()`'s `command` this driver delivers whole.
+   *
+   * A driver property, not a constant, because the two real ones differ by 16×.
+   * cmux's 1024 and Orca's 16384 were both *measured* the same way, after the same
+   * symptom: over the limit the command arrives truncated **with its Enter
+   * dropped**, so the fragment sits on the shell's input line — looking like it
+   * ran, inside an unterminated quote.
+   */
+  readonly commandLimit: number;
+
+  /**
+   * Put an already-running session into auto mode, or say it cannot.
+   *
+   * Driver-specific because it needs a key press, and not every terminal has one:
+   * there is no CLI for the permission mode of a *running* Claude
+   * (`--permission-mode` only applies at startup), so the only route is pressing
+   * what the footer says to press. A driver with no way to send shift+tab refuses,
+   * and the caller starts a fresh session with `--permission-mode auto`, which
+   * cannot miss.
+   */
+  ensureAutoMode(ref: string): Promise<{ ok: boolean; mode: string | null }>;
+}
+
+/**
+ * Will this command survive the trip to *this* terminal whole?
+ *
+ * Takes the driver because the limit is the driver's. It used to be a bare
+ * `fitsInCommand(command)` bound to cmux's 1024, which a second driver made simply
+ * wrong — and which `handoffs.test.ts` was asserting by importing `cmux.ts`
+ * directly, past the seam it is supposed to go through.
+ */
+export function fitsInCommand(
+  command: string,
+  driver: Pick<TerminalDriver, "commandLimit">,
+): boolean {
+  return commandBytes(command) <= driver.commandLimit;
+}
+
+export function commandBytes(command: string): number {
+  return new TextEncoder().encode(command).length;
 }
 
 export interface TerminalWindow {
@@ -83,6 +135,37 @@ export const cmuxDriver: TerminalDriver = {
   open: openTerminal,
   send: sendToWorkspace,
   screen: readScreen,
+  commandLimit: CMUX_COMMAND_LIMIT,
+  ensureAutoMode: cmuxEnsureAutoMode,
+};
+
+/**
+ * Orca: worktrees, and the terminals in them.
+ *
+ * `windowFor` is the same longest-prefix match cmux uses — Orca reports each
+ * terminal's `worktreePath`, so the join key is unchanged. What differs is that
+ * Orca puts several terminals in one worktree, which is why its `windows()` sorts
+ * the live and recently-active ones first.
+ */
+export const orcaDriver: TerminalDriver = {
+  name: "orca",
+  available: orcaAvailable,
+  windows: async () =>
+    (await listTerminals()).map((t) => ({
+      ref: t.ref,
+      title: t.title,
+      directory: t.directory,
+    })),
+  windowFor: (checkoutPath, windows) =>
+    windows.find((w) => w.directory === checkoutPath) ??
+    windows.find((w) => w.directory.startsWith(`${checkoutPath}/`)) ??
+    null,
+  focus: focusTerminal,
+  open: orcaOpenTerminal,
+  send: sendToTerminal,
+  screen: orcaReadScreen,
+  commandLimit: ORCA_COMMAND_LIMIT,
+  ensureAutoMode: orcaEnsureAutoMode,
 };
 
 /**
@@ -102,9 +185,14 @@ export const manualDriver: TerminalDriver = {
   open: async () => ({ ok: false, error: "no terminal integration — run it yourself" }),
   send: async () => ({ ok: false, error: "no terminal integration configured" }),
   screen: async () => null,
+  // It types nothing, so it truncates nothing. A finite limit here would make the
+  // hand-back path refuse to show you a long command — the one thing it is for.
+  commandLimit: Number.POSITIVE_INFINITY,
+  ensureAutoMode: async () => ({ ok: false, mode: null }),
 };
 
 const DRIVERS: Record<string, TerminalDriver> = {
+  orca: orcaDriver,
   cmux: cmuxDriver,
   manual: manualDriver,
 };
@@ -126,7 +214,19 @@ export async function terminal(): Promise<TerminalDriver> {
     resolved = DRIVERS[wanted]!;
     return resolved;
   }
-  resolved = (await cmuxDriver.available()) ? cmuxDriver : manualDriver;
+  // Orca first: it is the one that also owns the worktrees the queue is built
+  // from, so if both are installed it is the one holding the terminals that
+  // matter. cmux stays a first-class fallback, and `YANNICK_TERMINAL=cmux` forces
+  // it outright.
+  //
+  // Note this is decided ONCE per process. Starting Orca after yannick means
+  // `manual` until `yannick restart` — already the documented workflow, since the
+  // server is restarted after any change anyway.
+  resolved = (await orcaDriver.available())
+    ? orcaDriver
+    : (await cmuxDriver.available())
+      ? cmuxDriver
+      : manualDriver;
   return resolved;
 }
 
@@ -138,20 +238,15 @@ export function useTerminal(driver: TerminalDriver | null): void {
 /**
  * Is a Claude session sitting at its prompt in this window, and in which mode?
  *
- * Screen-reading, unlike the six operations above, is the same wherever the text
- * comes from: it is Claude's own output being parsed, so it lives here rather than
- * in a driver.
- */
-export { claudeIsWaiting, ensureAutoMode };
-
-/**
- * Will a command survive the trip to the terminal whole?
+ * Screen-reading, unlike the operations above, is the same wherever the text comes
+ * from: it is Claude's own output being parsed, so it lives in `screen.ts` and is
+ * re-exported here.
  *
- * cmux delivers 1024 bytes of `--command` and silently drops the rest along with
- * the Enter, so a long prompt has to travel in a file. Re-exported through the seam
- * because it is a property of the *driver*, and another one will have its own.
+ * **Both** parsers go through the seam. `permissionModeOf` used not to, which is
+ * why `handoff.test.ts` reached into `cmux.ts` for it — a test importing a driver
+ * to check something no driver owns.
  */
-export { fitsInCommand };
+export { claudeIsWaiting, permissionModeOf };
 
 function toWindow(w: CmuxWorkspace): TerminalWindow {
   return { ref: w.ref, title: w.title, directory: w.directory };

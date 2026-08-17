@@ -44,7 +44,8 @@ function checkout(path: string, branch: string | null = "main"): Checkout {
   return {
     path,
     name: path.split("/").pop()!,
-    color: null,
+    orca: null,
+    gitKnown: true,
     branch,
     dirtyCount: 0,
     untrackedCount: 0,
@@ -94,6 +95,7 @@ function snap(
     linkedPrStates: {},
     requiredChecks: [],
     githubHealth: "ok",
+    orcaReachable: true,
     viewer: "me",
     linearUser: "bradley",
     errors: [],

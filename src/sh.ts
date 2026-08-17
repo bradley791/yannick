@@ -65,6 +65,37 @@ export function shellQuote(word: string): string {
   return `'${word.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Bring a macOS app to the front.
+ *
+ * Every terminal driver needs this, and for the same measured reason: a
+ * multiplexer's own "select this tab" call changes what is showing *inside* the
+ * app but leaves OS focus where it was, so clicking Jump from Chrome appears to do
+ * nothing. `open -a` is the OS's own activation path and lands in ~100ms, where the
+ * in-app focus call measured ~1300ms and read as broken.
+ *
+ * `open -a <name>` depends on Launch Services knowing the app, so it falls back to
+ * the bundle that owns the binary actually on PATH — which resolves both
+ * `/Applications/cmux.app` and `/Applications/Orca.app`.
+ */
+export async function activateApp(
+  name: string,
+  binary = name.toLowerCase(),
+): Promise<{ ok: boolean; error?: string }> {
+  const byName = await run(["open", "-a", name], { timeoutMs: 5_000 });
+  if (byName.ok) return { ok: true };
+
+  const which = await runOut(["/usr/bin/which", binary]);
+  const bundle = which?.match(/^(.*\.app)\//)?.[1];
+  if (bundle) {
+    const byPath = await run(["open", "-a", bundle], { timeoutMs: 5_000 });
+    if (byPath.ok) return { ok: true };
+    return { ok: false, error: byPath.stderr.trim().slice(0, 150) };
+  }
+
+  return { ok: false, error: byName.stderr.trim().slice(0, 150) || `${name} app not found` };
+}
+
 /** Is this pid alive? `kill -0` semantics without spawning anything. */
 export function pidAlive(pid: number): boolean {
   try {

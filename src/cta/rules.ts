@@ -1,6 +1,6 @@
 import { DEFAULT_REPO } from "../config.ts";
 import type { LinearIssue, PullRequest, Snapshot } from "../types.ts";
-import { resolveTicketForPr, sessionIsWorking, type Stream } from "../join.ts";
+import { checkoutLabel, resolveTicketForPr, sessionIsWorking, type Stream } from "../join.ts";
 import { driftSteps, findDrift, unstartedIssues, type Drift } from "../reconcile.ts";
 import { graphitePrUrl, stackRoot } from "../collect/graphite.ts";
 import {
@@ -41,7 +41,7 @@ export function deriveAttention(
 
   for (const stream of byActivity) {
     const { checkout, session, ticket, pr, stack } = stream;
-    const where = checkout.name;
+    const where = checkoutLabel(checkout);
     // Linear's priority for this stream's ticket feeds every item it produces.
     const issue = ticket ? issuesByKey.get(ticket) : undefined;
 
@@ -788,7 +788,7 @@ function markWorking(items: Attention[], streams: Stream[]): Attention[] {
     return {
       ...item,
       working: {
-        checkout: stream.checkout.name,
+        checkout: checkoutLabel(stream.checkout),
         lastActivityAt: stream.session!.lastActivityAt,
       },
     };
@@ -960,6 +960,10 @@ function workIsDone(
   health: Snapshot["githubHealth"],
 ): boolean {
   if (!issue || !DONE_STATES.has(issue.stateType)) return false;
+  // "Clean and fully pushed" has to be *observed*. When `git status` failed the
+  // counts below are zero because nothing was counted, not because nothing is
+  // there — silencing the row on that would hide real uncommitted work.
+  if (!stream.checkout.gitKnown) return false;
   if (stream.checkout.dirtyCount !== 0 || stream.checkout.unpushed !== 0) return false;
   if (health !== "ok") return false;
   return stream.pr === null;

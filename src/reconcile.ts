@@ -1,5 +1,5 @@
 import type { LinearIssue, PullRequest, Snapshot } from "./types.ts";
-import { ticketFromBranch, ticketFromText, type Stream } from "./join.ts";
+import { checkoutLabel, ticketFromBranch, ticketFromText, type Stream } from "./join.ts";
 
 /**
  * Drift between the three systems.
@@ -107,7 +107,7 @@ export function findDrift(snapshot: Snapshot, streams: Stream[]): Drift[] {
       kind: "branch-no-ticket",
       checkoutPath: stream.checkout.path,
       pr: stream.pr?.number,
-      summary: `${stream.checkout.name} is on "${stream.checkout.branch}" with no ticket — Graphite-generated name?`,
+      summary: `${checkoutLabel(stream.checkout)} is on "${stream.checkout.branch}" with no ticket — Graphite-generated name?`,
     });
   }
 
@@ -126,7 +126,7 @@ export function findDrift(snapshot: Snapshot, streams: Stream[]): Drift[] {
     if (!s.checkout.branch || s.checkout.branch === "main") continue;
     byBranch.set(s.checkout.branch, [
       ...(byBranch.get(s.checkout.branch) ?? []),
-      s.checkout.name,
+      checkoutLabel(s.checkout),
     ]);
   }
   for (const [branch, names] of byBranch) {

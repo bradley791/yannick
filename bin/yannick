@@ -129,6 +129,12 @@ cmd_status() {
 import json, sys
 p = json.load(sys.stdin)
 s = p["snapshot"]
+# Checkouts come from Orca. Without it the queue is not empty, it is UNKNOWN, and
+# printing "next 0" would read as "nothing to do" — so say the one true thing.
+if not s.get("orcaReachable", True):
+    print("  Orca is not answering, so the checkout list is unknown.")
+    print("  Nothing is shown rather than shown as empty. Start Orca (`orca open`).")
+    sys.exit(0)
 print("  next %d  blocked %d  merge-queue %d  tickets %d"
       % (len(p["queue"]), len(p["blocked"]), len(p["mergeQueue"]), len(s["issues"])))
 line = "  github %s" % s["githubHealth"]

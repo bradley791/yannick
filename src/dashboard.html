@@ -45,6 +45,8 @@
   .head {
     grid-area: head; display: flex; align-items: center; gap: 10px;
     flex-wrap: wrap; padding: 0 2px;
+    /* Anchors #errdetail, which drops out of the warning pill. */
+    position: relative;
   }
   h1 { font-size: 13px; font-weight: 650; margin: 0; letter-spacing: -0.01em; white-space: nowrap; }
   .meta { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -97,8 +99,22 @@
   .errpill {
     font-size: 10.5px; color: var(--bad); font-family: var(--mono);
     border: 1px solid color-mix(in srgb, var(--bad) 40%, transparent);
-    border-radius: 999px; padding: 1px 7px; cursor: help;
+    border-radius: 999px; padding: 1px 7px; cursor: pointer;
   }
+  .errpill:hover { border-color: var(--bad); }
+  /* The warnings themselves. A native `title` tooltip was the only way to read
+     these, which meant a degraded collect — the case where the queue is missing
+     rows — announced itself as an unreadable number. */
+  #errdetail {
+    position: absolute; top: 26px; left: 8px; right: 8px; z-index: 40;
+    background: var(--panel); border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent);
+    border-radius: 6px; padding: 8px 10px; font-family: var(--mono); font-size: 11px;
+    max-height: 40vh; overflow-y: auto; box-shadow: 0 8px 24px rgba(0,0,0,.5);
+  }
+  #errdetail .row { display: flex; gap: 8px; padding: 3px 0; align-items: baseline; }
+  #errdetail .row + .row { border-top: 1px solid var(--line); }
+  #errdetail .src { color: var(--bad); flex: 0 0 auto; }
+  #errdetail .msg { color: var(--fg); word-break: break-word; white-space: pre-wrap; }
 
   /* ---- panels ---- */
   .panel {
@@ -596,7 +612,7 @@ function renderQueue(queue, workspaces) {
       );
     }
     if (it.checkoutPath) {
-      acts.push(`<button data-jump="${esc(it.checkoutPath)}" title="${workspaces[it.checkoutPath] ? "Open this checkout in cmux" : "Copy a cd command — no cmux workspace for this checkout"}">${workspaces[it.checkoutPath] ? "cmux" : "cd"}</button>`);
+      acts.push(`<button data-jump="${esc(it.checkoutPath)}" title="${workspaces[it.checkoutPath] ? `Open this checkout in ${term()}` : `Copy a cd command — no ${term()} window for this checkout`}">${workspaces[it.checkoutPath] ? esc(term()) : "cd"}</button>`);
     }
     acts.push(
       it.dismissed
@@ -676,14 +692,14 @@ function renderStreams(streams, workspaces) {
     streams.map((s) => {
       const c = s.checkout, sess = s.session;
       return `<tr>
-        <td class="name">${esc(c.name.replace(/^<repo>-?/, "") || "<repo>")}</td>
+        <td class="name" title="${esc(c.path)}">${esc(checkoutLabel(c))}</td>
         <td class="mono">${s.ticket ? esc(s.ticket) : '<span class="faint">—</span>'}</td>
         <td class="mono trunc" title="${esc(c.branch || "")}">${esc(c.branch || "detached")}</td>
         <td>${sess ? `<span class="pill ${esc(sess.status)}">${esc(sess.status)}</span>` : '<span class="faint">—</span>'}</td>
         <td class="faint mono">${sess ? esc(relTime(sess.lastActivityAt)) : "—"}</td>
         <td class="mono">${c.dirtyCount ? `<span class="bad">${c.dirtyCount}●</span>` : '<span class="faint">—</span>'}</td>
         <td class="mono">${prCell(s.pr, s.stack)}</td>
-        <td><button data-jump="${esc(c.path)}" title="${workspaces[c.path] ? "Open in cmux" : "Copy a cd command"}" style="font-size:10px;padding:0 5px;background:none;border:1px solid var(--line);border-radius:4px;color:var(--mute);cursor:pointer">${workspaces[c.path] ? "cmux" : "cd"}</button></td>
+        <td><button data-jump="${esc(c.path)}" title="${workspaces[c.path] ? `Open in ${term()}` : "Copy a cd command"}" style="font-size:10px;padding:0 5px;background:none;border:1px solid var(--line);border-radius:4px;color:var(--mute);cursor:pointer">${workspaces[c.path] ? esc(term()) : "cd"}</button></td>
       </tr>`;
     }).join("") + "</tbody>";
 }
@@ -811,7 +827,7 @@ function renderPorts(blocks) {
 async function jump(path, workspaces) {
   if (!workspaces[path]) {
     await navigator.clipboard?.writeText("cd " + path).catch(() => {});
-    toast("No cmux workspace — copied: cd " + path);
+    toast(`No ${term()} window — copied: cd ` + path);
     return;
   }
   try {
@@ -820,11 +836,69 @@ async function jump(path, workspaces) {
       body: JSON.stringify({ checkout: path }),
     });
     const out = await res.json();
-    toast(out.ok ? "cmux → " + path.split("/").pop() : (out.error || "could not switch to cmux"));
-  } catch (err) { toast("cmux switch failed: " + err.message); }
+    toast(out.ok ? `${term()} → ` + path.split("/").pop() : (out.error || `could not switch to ${term()}`));
+  } catch (err) { toast(`${term()} switch failed: ` + err.message); }
 }
 
 let current = null;
+
+/**
+ * The name of the terminal driver actually running — "orca", "cmux" or "manual".
+ *
+ * Every jump button and toast used to say "cmux" outright. With a second real
+ * driver those labels were wrong whenever it was not the one answering, and
+ * "could not switch to cmux" is a confusing thing to read when cmux is not
+ * installed. Falls back to a neutral word before the first payload arrives.
+ */
+function term() {
+  return current?.terminal && current.terminal !== "unknown" ? current.terminal : "terminal";
+}
+
+/**
+ * What to call a checkout. Mirrors `checkoutLabel` in join.ts — kept in step with it
+ * deliberately, since the CLI and this table should not name the same tree
+ * differently.
+ *
+ * Orca's label beats the directory, because a worktree's basename is a branch slug:
+ * `08-14-fix_metering_capture_openai_cache_writes_on_the_crm_autofill_path` is 66
+ * characters. The exception is the canonical checkout, which Orca calls "main" in
+ * every repo — the directory is the repo there, and unique.
+ */
+function checkoutLabel(c) {
+  if (c.orca?.isMain) return c.name;
+  return c.orca?.displayName || c.name;
+}
+
+/** Warnings the last collect produced, and whether the list is open. */
+let errsOpen = false;
+let lastErrs = [];
+
+/**
+ * The warning pill, and the panel it opens.
+ *
+ * Kept as one function so the pill and the panel can never disagree about how
+ * many there are — the count is the only thing that used to be visible.
+ */
+function renderErrors(errs) {
+  lastErrs = errs || [];
+  if (!lastErrs.length) {
+    errsOpen = false;
+    $("errslot").innerHTML = "";
+    return;
+  }
+  const n = lastErrs.length;
+  $("errslot").innerHTML =
+    `<span class="errpill" data-errs title="Click to read them">${n} warning${n > 1 ? "s" : ""}${errsOpen ? " ▾" : ""}</span>` +
+    (errsOpen
+      ? `<div id="errdetail">${lastErrs
+          .map(
+            (e) =>
+              `<div class="row"><span class="src">${esc(e.source)}</span>` +
+              `<span class="msg">${esc(e.message)}</span></div>`,
+          )
+          .join("")}</div>`
+      : "");
+}
 let loading = false;
 let collectedAt = null;
 let capsLabel = "report-only";
@@ -864,6 +938,26 @@ function applyHandOffSticky(payload) {
 function render() {
   const p = current;
   if (!p) return;
+
+  // Checkouts come from Orca. Without it the queue is UNKNOWN, not empty — and an
+  // empty board is the most confident lie this page can tell, because "nothing
+  // needs attention" is exactly what it looks like. Say the true thing instead,
+  // and render none of the panels rather than a set of empty ones.
+  if (p.snapshot && p.snapshot.orcaReachable === false) {
+    $("queue-n").textContent = "";
+    $("queue-body").innerHTML =
+      `<div class="empty"><b>Orca is not answering.</b><br>` +
+      `The checkout list is unknown, so nothing is shown rather than shown as empty.<br>` +
+      `Start it with <code>orca open</code>, then refresh.</div>`;
+    for (const id of ["streams", "blocked", "mq", "drift", "ports", "hiddenslot", "tickets"]) {
+      const el = $(id);
+      if (el) el.innerHTML = "";
+    }
+    collectedAt = p.snapshot.collectedAt;
+    renderMeta();
+    return;
+  }
+
   applyHandOffSticky(p);
 
   // Dismissed cards are rendered only when explicitly revealed, so the count
@@ -896,9 +990,11 @@ function render() {
     });
   }
   const errs = p.snapshot.errors || [];
-  $("errslot").innerHTML = errs.length
-    ? `<span class="errpill" title="${esc(errs.map((e) => e.source + ": " + e.message).join("\n"))}">${errs.length} warning${errs.length > 1 ? "s" : ""}</span>`
-    : "";
+  // Clickable, not a `title` tooltip. These warnings are the explanation for a
+  // queue that is quietly missing rows — a GraphQL outage empties
+  // `unresolvedThreads`, so every "resolve comments" row disappears with no other
+  // sign — and an explanation you cannot read is not one.
+  renderErrors(errs);
 
   const caps = Object.entries(p.capabilities || {}).filter(([, v]) => v).map(([k]) => k);
   capsLabel = caps.length ? "actions: " + caps.join(",") : "report-only";
@@ -917,7 +1013,9 @@ async function load(fresh) {
     render();
   } catch (err) {
     $("meta").textContent = "collector error";
-    $("errslot").innerHTML = `<span class="errpill">${esc(err.message)}</span>`;
+    // Through the same path, so this pill opens like every other one — and so a
+    // stale `lastErrs` from the previous poll cannot be what a click reveals.
+    renderErrors([{ source: "dashboard", message: err.message }]);
   } finally {
     // Count from when the data actually landed, so a slow collect doesn't
     // immediately trigger the next one.
@@ -1062,6 +1160,20 @@ async function post(path, id, undo) {
 }
 
 document.addEventListener("click", async (e) => {
+  // The warnings pill opens the warnings. Handled before anything else because a
+  // degraded collect is the thing most worth reading, and it used to be the thing
+  // least possible to read.
+  if (e.target.closest("[data-errs]")) {
+    errsOpen = !errsOpen;
+    renderErrors(lastErrs);
+    return;
+  }
+  // A click anywhere else closes it, so it never sits over the queue.
+  if (errsOpen && !e.target.closest("#errdetail")) {
+    errsOpen = false;
+    renderErrors(lastErrs);
+  }
+
   const d = e.target.closest("[data-dismiss]");
   if (d) {
     const id = d.dataset.dismiss;

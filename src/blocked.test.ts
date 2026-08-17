@@ -44,6 +44,7 @@ const snap = (issues: LinearIssue[]): Snapshot => ({
   linkedPrStates: {},
   requiredChecks: [],
   githubHealth: "ok",
+  orcaReachable: true,
   viewer: "me",
   linearUser: "bradley",
   errors: [],

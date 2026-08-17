@@ -1,7 +1,8 @@
 import { CONFIG_PATH, loadConfig, type Capabilities } from "./config.ts";
-import { run } from "./sh.ts";
+import { run, shellQuote } from "./sh.ts";
+import { orcaJson, shortBranch } from "./orcacli.ts";
 import { assertClean, type Scrubbed } from "./scrub.ts";
-import type { Stream } from "./join.ts";
+import { checkoutLabel, type Stream } from "./join.ts";
 import type { ClaudeSession, LinearIssue } from "./types.ts";
 
 /**
@@ -92,6 +93,74 @@ export async function gtRestack(checkoutPath: string): Promise<ActionResult> {
     });
     return { ok: r.ok, detail: (r.ok ? r.stdout : r.stderr).trim().slice(0, 2000) };
   });
+}
+
+/**
+ * The `orca worktree create` line for a piece of work, as it would be typed.
+ *
+ * Built separately from running it so the refusal can *be* the command: with
+ * `capabilities.createWorktree` off, yannick hands you this to paste, which is the
+ * same bargain the manual terminal driver makes.
+ *
+ * Two things about the name that are not obvious, both measured:
+ *
+ *  - `--name` is **not** the branch name. Orca prefixes your git user and flattens
+ *    slashes, so `--name bradley/ent-1303-x` yields branch
+ *    `bradley791/bradley-ent-1303-x`. Passing Linear's `gitBranchName` therefore
+ *    does not reproduce Linear's branch, and its branch-name autolinking will not
+ *    fire — which is why `--linear-issue` is always passed. That link is what
+ *    yannick reads back, and the only ticket join that survives the mangling.
+ *  - `--base-branch` picks the *starting commit*, not an existing branch to check
+ *    out. `orca worktree create` always makes a new branch; there is no flag that
+ *    checks out an existing one.
+ */
+export function createWorktreeCommand(opts: {
+  repoId: string;
+  name: string;
+  linearIssue?: string | null;
+  baseBranch?: string | null;
+}): string {
+  const args = ["orca", "worktree", "create", "--repo", `id:${opts.repoId}`, "--name", opts.name];
+  if (opts.linearIssue) args.push("--linear-issue", opts.linearIssue);
+  if (opts.baseBranch) args.push("--base-branch", opts.baseBranch);
+  return args.map((a) => (/^[A-Za-z0-9._:/-]+$/.test(a) ? a : shellQuote(a))).join(" ");
+}
+
+/**
+ * Make a worktree for a piece of work.
+ *
+ * The one headless mutation that is not a *change* — it adds a directory and a
+ * branch and touches nothing that already exists. Still gated, because it runs the
+ * repo's setup script and names a branch (see `Capabilities.createWorktree`).
+ *
+ * No `--agent`/`--prompt`: verified that Orca's CLI has **no permission-mode flag
+ * anywhere**, so an agent started that way would stop at the first permission
+ * prompt — and a delegated task that stops on a prompt has not been delegated.
+ * The worktree is created bare and the agent is started by the command typed into
+ * its terminal, which can say `--permission-mode auto`.
+ */
+export async function createWorktree(opts: {
+  repoId: string;
+  name: string;
+  linearIssue?: string | null;
+  baseBranch?: string | null;
+}): Promise<{ ok: boolean; path?: string; branch?: string; detail: string }> {
+  await requireCapability("createWorktree");
+
+  const args = ["worktree", "create", "--repo", `id:${opts.repoId}`, "--name", opts.name];
+  if (opts.linearIssue) args.push("--linear-issue", opts.linearIssue);
+  if (opts.baseBranch) args.push("--base-branch", opts.baseBranch);
+
+  const r = await orcaJson<{ worktree?: { path?: string; branch?: string } }>(args, 180_000);
+  if (!r.ok) return { ok: false, detail: r.error };
+
+  const wt = r.result.worktree ?? {};
+  return {
+    ok: Boolean(wt.path),
+    path: wt.path,
+    branch: shortBranch(wt.branch ?? null) ?? undefined,
+    detail: wt.path ? `created ${wt.branch ?? opts.name}` : "orca reported no worktree",
+  };
 }
 
 // --- Outbound: gated AND type-guarded ------------------------------------
@@ -374,6 +443,10 @@ export function localWorkBlocks(streams: Stream[], branch: string): string | nul
   // flight, and one of them should not stop an agent working the branch.
   const tracked = checkout.dirtyCount - checkout.untrackedCount;
   const wip = [
+    // Same principle as the `unknown` session status just below: a git state this
+    // code could not read must never come out as "safe to write under". Without
+    // this, a failed `git status` yields zero dirty files and reads as clean.
+    !checkout.gitKnown ? "an unreadable git state" : "",
     tracked > 0 ? `${tracked} uncommitted file(s)` : "",
     checkout.unpushed > 0 ? `${checkout.unpushed} unpushed commit(s)` : "",
     checkout.unpushed < 0 ? "no upstream branch" : "",
@@ -381,7 +454,7 @@ export function localWorkBlocks(streams: Stream[], branch: string): string | nul
   ].filter(Boolean);
 
   if (!wip.length) return null;
-  return `${checkout.name} is on that branch with ${wip.join(" and ")} — do it there instead`;
+  return `${checkoutLabel(checkout)} is on that branch with ${wip.join(" and ")} — do it there instead`;
 }
 
 /**
@@ -416,12 +489,25 @@ export function borrowBlockers(
   if (checkout.repo !== repo) {
     return `a clone of ${checkout.repo ?? "no known repo"}`;
   }
+  /**
+   * The canonical checkout is never borrowable.
+   *
+   * Under the worktree model this is the one tree that must keep its branch: git
+   * refuses to check out a branch that is already live in another worktree, so
+   * switching the main worktree onto someone's branch also breaks
+   * `git worktree add` for it. Note this reverses an old preference — `freeCheckout`
+   * used to *prefer* the checkout sitting on main as the least disruptive, which
+   * now picks the worst possible one.
+   */
+  if (checkout.orca?.isMain) return "the canonical checkout — make a worktree instead";
   const pending = session?.todos.filter((t) => t.status !== "completed") ?? [];
   // Untracked files are not work a branch switch can strand: no branch refers to
   // them, git carries them along, nothing is lost. Counting them made
   // repo-green "1 uncommitted file(s)" over a stray experiment script.
   const tracked = checkout.dirtyCount - checkout.untrackedCount;
   const reasons = [
+    // An unread git state is not a clean one — see `localWorkBlocks`.
+    !checkout.gitKnown ? "an unreadable git state" : "",
     tracked > 0 ? `${tracked} uncommitted file(s)` : "",
     checkout.unpushed > 0 ? `${checkout.unpushed} unpushed commit(s)` : "",
     checkout.unpushed < 0 ? "no upstream branch" : "",
@@ -452,7 +538,7 @@ export function whyNoneFree(
   if (clones.length === 0) return `no clone of ${repo} is checked out here`;
 
   return clones
-    .map((s) => `${s.checkout.name}: ${borrowBlockers(s, repo, alsoBusy) ?? "free"}`)
+    .map((s) => `${checkoutLabel(s.checkout)}: ${borrowBlockers(s, repo, alsoBusy) ?? "free"}`)
     .join("; ");
 }
 

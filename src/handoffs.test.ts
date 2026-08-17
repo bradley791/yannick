@@ -10,11 +10,11 @@ import {
   writeHandOffFile,
 } from "./handoffs.ts";
 import { LAND_ON_MAIN, newTaskCommand, stashCommand } from "./handoffs.ts";
-import { COMMAND_LIMIT, fitsInCommand } from "./cmux.ts";
+import { cmuxDriver, fitsInCommand, orcaDriver, type TerminalWindow } from "./terminal.ts";
 import { commentsTask } from "./actions.ts";
-import type { CmuxWorkspace } from "./cmux.ts";
+
 import type { Attention } from "./cta/types.ts";
-import type { Checkout, ClaudeSession, Snapshot } from "./types.ts";
+import type { OrcaWorktree, Checkout, ClaudeSession, Snapshot } from "./types.ts";
 import type { Stream } from "./join.ts";
 
 /**
@@ -28,7 +28,8 @@ const NOW = Date.parse("2026-08-11T12:00:00Z");
 const checkout = (over: Partial<Checkout> = {}): Checkout => ({
   path: ORANGE,
   name: "repo-orange",
-  color: "orange",
+  orca: null,
+  gitKnown: true,
   branch: "main",
   dirtyCount: 0,
   untrackedCount: 0,
@@ -90,15 +91,14 @@ const row = (over: Partial<Attention> = {}): Attention => ({
   ...over,
 });
 
-const workspace = (over: Partial<CmuxWorkspace> = {}): CmuxWorkspace => ({
+const workspace = (over: Partial<TerminalWindow> = {}): TerminalWindow => ({
   ref: "workspace:12",
   title: "ABC-1197",
   directory: ORANGE,
-  selected: false,
   ...over,
 });
 
-const ctx = (over: { streams?: Stream[]; workspaces?: CmuxWorkspace[]; now?: number } = {}) => {
+const ctx = (over: { streams?: Stream[]; workspaces?: TerminalWindow[]; now?: number } = {}) => {
   const streams = over.streams ?? [stream()];
   return {
     streams,
@@ -125,8 +125,10 @@ describe("a long task does not travel in the command", () => {
 
   test("the real task that broke it is well over the limit", () => {
     // Not a hypothetical: this is the prompt from the reported hand-off.
-    expect(fitsInCommand(task)).toBe(false);
-    expect(COMMAND_LIMIT).toBe(1024);
+    expect(fitsInCommand(task, cmuxDriver)).toBe(false);
+    expect(cmuxDriver.commandLimit).toBe(1024);
+    // The same task fits Orca, which is why the limit had to become the driver's.
+    expect(fitsInCommand(task, orcaDriver)).toBe(true);
   });
 
   test("but the command that carries it fits, with a 90-character branch", () => {
@@ -135,7 +137,7 @@ describe("a long task does not travel in the command", () => {
       permissionMode: "auto",
       taskPath: "/Users/you/.rogo-orch/tasks/write-code-abc123.task",
     });
-    expect(fitsInCommand(command)).toBe(true);
+    expect(fitsInCommand(command, cmuxDriver)).toBe(true);
     // The git still runs in the open, which is the point of typing it at all.
     expect(command).toContain("git switch");
     expect(command).toContain("claude --permission-mode auto");
@@ -210,7 +212,7 @@ describe("loose files are parked, not stepped over", () => {
   test("it chains ahead of the switch, and is short enough to type", () => {
     const chained = `${stashCommand("ABC-1197")} && ${LAND_ON_MAIN}`;
     expect(chained.indexOf("stash")).toBeLessThan(chained.indexOf("switch"));
-    expect(fitsInCommand(chained)).toBe(true);
+    expect(fitsInCommand(chained, cmuxDriver)).toBe(true);
   });
 });
 
@@ -236,7 +238,7 @@ describe("new task: a blank slate on current main", () => {
   });
 
   test("and it is far too short to be truncated", () => {
-    expect(fitsInCommand(newTaskCommand("auto"))).toBe(true);
+    expect(fitsInCommand(newTaskCommand("auto"), cmuxDriver)).toBe(true);
   });
 });
 
@@ -284,40 +286,66 @@ describe("a row this process handed off keeps its chip", () => {
   });
 });
 
-describe("cmux's own workspace titles are the durable signal", () => {
-  test("a workspace named for the ticket, over a working session, marks the row", () => {
-    // No record at all — this is what survives a server restart.
-    const [out] = markDelegated([row()], ctx({ workspaces: [workspace()] }));
+describe("the worktree's own record is the durable signal", () => {
+  /** A worktree Orca knows about, with whatever it has recorded. */
+  const orca = (over: Partial<OrcaWorktree> = {}): OrcaWorktree => ({
+    id: "repo::/w",
+    displayName: "repo-orange",
+    isMain: false,
+    workspaceStatus: "in-progress",
+    linearIssue: null,
+    linkedPr: null,
+    ...over,
+  });
+  const linked = (o: Partial<OrcaWorktree>, s = session()) =>
+    ctx({ streams: [stream({ checkout: checkout({ orca: orca(o) }), session: s })] });
+
+  test("a recorded Linear link, over a working session, marks the row", () => {
+    // No hand-off record at all — this is what survives a server restart.
+    const [out] = markDelegated([row()], linked({ linearIssue: "ABC-1197" }));
     expect(out!.working).toEqual({ checkout: "repo-orange", lastActivityAt: NOW - 30_000 });
   });
 
-  test("a workspace in a subdirectory of the checkout still resolves", () => {
-    const nested = workspace({ directory: `${ORANGE}/apps/frontend` });
-    expect(markDelegated([row()], ctx({ workspaces: [nested] }))[0]!.working).toBeDefined();
+  test("the branch name carries it when Orca has no link", () => {
+    const s = ctx({
+      streams: [stream({ checkout: checkout({ branch: "bradley/abc-1197-thing" }) })],
+    });
+    expect(markDelegated([row()], s)[0]!.working).toBeDefined();
+  });
+
+  test("the worktree's display name is the last resort", () => {
+    const [out] = markDelegated([row()], linked({ displayName: "ABC-1197 temp credit boost" }));
+    expect(out!.working).toBeDefined();
   });
 
   test("an idle session means the plan is done, so no chip", () => {
-    const idle = [stream({ session: session({ status: "idle", midTurn: false }) })];
-    const out = markDelegated([row()], ctx({ streams: idle, workspaces: [workspace()] }));
+    const idle = session({ status: "idle", midTurn: false });
+    const out = markDelegated([row()], linked({ linearIssue: "ABC-1197" }, idle));
     expect(out[0]!.working).toBeUndefined();
-  });
-
-  test("workspaces named after a colour, or nothing, are ignored", () => {
-    for (const title of ["orange", "Yannick", "", "pr-3756"]) {
-      const out = markDelegated([row()], ctx({ workspaces: [workspace({ title })] }));
-      expect(out[0]!.working).toBeUndefined();
-    }
   });
 
   test("it marks the right ticket and nothing else", () => {
     const other = row({ id: "start-ticket-other", ticket: "ABC-1195" });
-    const out = markDelegated([row(), other], ctx({ workspaces: [workspace()] }));
+    const out = markDelegated([row(), other], linked({ linearIssue: "ABC-1197" }));
     expect(out[0]!.working).toBeDefined();
     expect(out[1]!.working).toBeUndefined();
   });
 
-  test("a workspace outside every known checkout is ignored", () => {
-    const stray = workspace({ directory: "/Users/you/somewhere-else" });
-    expect(markDelegated([row()], ctx({ workspaces: [stray] }))[0]!.working).toBeUndefined();
+  test("a worktree with nothing identifying is ignored", () => {
+    for (const displayName of ["orange", "dev work", "", "pr-3756"]) {
+      const out = markDelegated([row()], linked({ displayName }));
+      expect(out[0]!.working).toBeUndefined();
+    }
+  });
+
+  test("an agent-written terminal title never marks a row", () => {
+    // The regression this rewrite prevents. Orca titles its terminals from what
+    // the agent is doing, so a title quoting a ticket id is prose, not a record —
+    // and pinning a wip chip on it would claim work that is not happening there.
+    const out = markDelegated(
+      [row()],
+      ctx({ workspaces: [workspace({ title: "✳ Investigate ABC-1197 failing checks" })] }),
+    );
+    expect(out[0]!.working).toBeUndefined();
   });
 });

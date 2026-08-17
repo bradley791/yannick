@@ -310,7 +310,8 @@ describe("what makes a checkout free to borrow", () => {
   const clone = (over: Partial<Checkout> = {}): Checkout => ({
     path: "~/source/repo-green",
     name: "repo-green",
-    color: "green",
+    orca: null,
+    gitKnown: true,
     branch: "main",
     dirtyCount: 0,
     untrackedCount: 0,
@@ -334,6 +335,32 @@ describe("what makes a checkout free to borrow", () => {
   test("clean, pushed and idle is free", () => {
     expect(borrowBlockers(clean(), REPO)).toBeNull();
     expect(borrowBlockers(clean({ session: null }), REPO)).toBeNull();
+  });
+
+  test("a git state that could not be read is not a clean one", () => {
+    // The trap this closes: a failed `git status` produces zero dirty files, and
+    // zero dirty files is exactly what a pristine tree produces. Defaulting to
+    // "clean" would switch a branch out from under uncommitted work.
+    const unreadable = clean({ checkout: clone({ gitKnown: false }) });
+    expect(borrowBlockers(unreadable, REPO)).toContain("unreadable git state");
+  });
+
+  test("the canonical checkout is never borrowed", () => {
+    // Two worktrees cannot hold one branch, so switching the main worktree onto
+    // someone's branch breaks `git worktree add` for that branch everywhere else.
+    const main = clean({
+      checkout: clone({
+        orca: {
+          id: "r::/p",
+          displayName: "main",
+          isMain: true,
+          workspaceStatus: null,
+          linearIssue: null,
+          linkedPr: null,
+        },
+      }),
+    });
+    expect(borrowBlockers(main, REPO)).toContain("canonical checkout");
   });
 
   test("a finished session's recap does NOT block it — the reported bug", () => {
@@ -414,7 +441,8 @@ describe("a branch with work in flight is never delegated", () => {
   const checkout = (over: Partial<Checkout> = {}): Checkout => ({
     path: "~/source/repo-red",
     name: "repo-red",
-    color: "red",
+    orca: null,
+    gitKnown: true,
     branch: "dev/abc-1131-credits",
     dirtyCount: 0,
     untrackedCount: 0,

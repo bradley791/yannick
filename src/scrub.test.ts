@@ -50,6 +50,44 @@ describe("scrubOutbound refuses what it cannot rewrite", () => {
     }
   });
 
+  test("`-orca` is a local suffix like any other", () => {
+    // The canonical checkout is `<repo>-orca`, which is structurally `<repo>-blue`.
+    // Missing it would have meant the worktree migration introduced the very leak
+    // this module exists to stop.
+    expect(String(scrubOutbound("Fixed in repo-orca at HEAD"))).toBe("Fixed in repo at HEAD");
+    expect(() => assertClean("repo-orca")).toThrow(EgressViolation);
+  });
+
+  test("but bare `orca` is the tool's name, not a place", () => {
+    // Unlike a colour, "orca" appears in ordinary prose. Refusing it would reject
+    // drafts that leak nothing — so it is deliberately absent from PLACE_SUFFIXES.
+    expect(String(scrubOutbound("I reran the checks in Orca."))).toBe(
+      "I reran the checks in Orca.",
+    );
+    expect(isClean("the orca worktree finished setup")).toBe(true);
+  });
+});
+
+describe("worktree paths are stripped, not half-stripped", () => {
+  test("an absolute worktree path leaves only the repo-relative remainder", () => {
+    // The bug: this used to fall through every rewrite except HOME_PATH, which
+    // strips `/Users/<name>/` only — so assertClean saw no `/Users/` and PASSED a
+    // string still reading `orca/workspaces/<project>/<worktree>/apps/a.tsx`.
+    const out = String(
+      scrubOutbound(`See ${HOME}/orca/workspaces/repo-orca/bradley-ent-1303-x/apps/a.tsx`),
+    );
+    expect(out).toBe("See apps/a.tsx");
+    expect(out).not.toContain("workspaces");
+    expect(out).not.toContain("bradley-ent-1303-x");
+  });
+
+  test("the half-stripped relative form is refused outright", () => {
+    expect(() => assertClean("orca/workspaces/repo-orca/bradley-ent-1303-x/apps/a.tsx")).toThrow(
+      EgressViolation,
+    );
+    expect(isClean("orca/workspaces/repo-orca")).toBe(false);
+  });
+
   test("rejects any home-directory path, not just your", () => {
     expect(() => assertClean("/Users/someoneelse/source/x")).toThrow(EgressViolation);
   });

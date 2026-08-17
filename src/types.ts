@@ -53,13 +53,48 @@ export interface SessionTodo {
   status: "pending" | "in_progress" | "completed" | string;
 }
 
+/**
+ * What Orca knows about a worktree, beyond what git can say.
+ *
+ * Kept as one nullable object rather than six loose fields because these facts
+ * arrive from one source and are absent *together* — `null` says "git found this
+ * tree, Orca did not describe it", which is a real and expected state: Orca hides
+ * worktrees it did not create, so a `git worktree add` you typed yourself lands
+ * here with no record.
+ *
+ * ALL LOCAL DISPLAY ONLY. None of it goes outbound.
+ */
+export interface OrcaWorktree {
+  /** `<repoId>::<path>` — the handle to pass back to `orca` as `id:<…>`. */
+  id: string;
+  /** Orca's own label: `main` for the canonical checkout, else the worktree name.
+   *  Worth preferring in prose, because a worktree's directory basename is a
+   *  70-character branch slug. */
+  displayName: string;
+  /** The canonical repo checkout. Never a candidate for new work — switching it
+   *  strands every other worktree that wants that branch. */
+  isMain: boolean;
+  /** Orca's board column: todo | in-progress | in-review | completed. User-maintained
+   *  intent, so it is displayed and never ruled on. */
+  workspaceStatus: string | null;
+  /**
+   * A Linear issue explicitly linked to this worktree.
+   *
+   * The only reliable ticket join under the worktree model: `orca worktree create`
+   * prefixes the git user and flattens slashes, so `ticketFromBranch` — which needs
+   * the key to follow a `/` — finds nothing in `bradley791/bradley-ent-1303-x`.
+   */
+  linearIssue: string | null;
+  linkedPr: number | null;
+}
+
 export interface Checkout {
-  /** Absolute path, e.g. ~/source/repo-blue. */
+  /** Absolute path, e.g. ~/orca/workspaces/repo/ent-1303-thing. */
   path: string;
   /** Directory basename — LOCAL DISPLAY ONLY. Never send outbound. */
   name: string;
-  /** The color suffix, when present. LOCAL DISPLAY ONLY. */
-  color: string | null;
+  /** Orca's record for this worktree, or null if it has none. LOCAL DISPLAY ONLY. */
+  orca: OrcaWorktree | null;
   branch: string | null;
   /** Count of entries in `git status --porcelain`. */
   dirtyCount: number;
@@ -79,6 +114,15 @@ export interface Checkout {
    * is the same risk.
    */
   unpushed: number;
+  /**
+   * Was the git inspection believed?
+   *
+   * False means `dirtyCount`, `untrackedCount` and `unpushed` are **UNKNOWN**, not
+   * zero. A failed `git status` used to yield 0 entries, which reads as *clean* —
+   * the worst possible false answer for a rule deciding whether it is safe to write
+   * in a tree. Same reasoning as `githubHealth`: absence is not evidence.
+   */
+  gitKnown: boolean;
   /** owner/repo from the origin remote. */
   repo: string | null;
   headSha: string | null;
@@ -239,6 +283,20 @@ export interface Snapshot {
    * `no-details` means the list is right but CI and review threads are missing.
    */
   githubHealth: "ok" | "no-details" | "failed";
+  /**
+   * Did Orca answer when asked which repos exist?
+   *
+   * False makes the whole snapshot unusable rather than degraded, and that is the
+   * deliberate choice: with no checkouts, `unstartedIssues` cannot tell what is
+   * already in flight and offers every in-flight ticket as unstarted — up to five
+   * rows telling you to begin work you are six minutes into. Suppressing rules one
+   * by one was the alternative; refusing to render is the version that cannot be
+   * got wrong later by a rule that forgets to check.
+   *
+   * Unlike `githubHealth`, no rule reads this. The server and CLI stop before any
+   * rule runs.
+   */
+  orcaReachable: boolean;
   /**
    * Status checks that gate merging into main. Empty here — the repo's rulesets
    * require review, not checks — so a red check is advisory, not a blocker.

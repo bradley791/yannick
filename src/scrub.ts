@@ -1,6 +1,10 @@
-import { homedir } from "node:os";
-import { REPO_NAME } from "./config.ts";
-import { CHECKOUT_COLORS } from "./collect/repos.ts";
+import {
+  LOCAL_SUFFIXES,
+  PLACE_SUFFIXES,
+  REPO_NAME,
+  SOURCE_ROOT,
+  WORKTREE_ROOT,
+} from "./config.ts";
 
 /**
  * A string that has been through `scrubOutbound` and is safe to send to
@@ -24,15 +28,27 @@ export class EgressViolation extends Error {
   }
 }
 
-const COLORS = CHECKOUT_COLORS.join("|");
-const SOURCE_ROOT = `${homedir()}/source`;
+const SUFFIXES = LOCAL_SUFFIXES.join("|");
+const COLORS = PLACE_SUFFIXES.join("|");
 
-/** `<repo>-blue` → `<repo>`. The colour is never meaningful to anyone else. */
-const COLORED_REPO = new RegExp(`\\b(${REPO_NAME})-(?:${COLORS})\\b`, "gi");
+/** `<repo>-blue`, `<repo>-orca` → `<repo>`. The suffix means nothing to anyone else. */
+const COLORED_REPO = new RegExp(`\\b(${REPO_NAME})-(?:${SUFFIXES})\\b`, "gi");
 
 /** Absolute paths under the source root leak both the checkout and the username. */
-const SOURCE_PATH = new RegExp(
-  `${escapeRe(SOURCE_ROOT)}/[A-Za-z0-9._-]+/?`,
+const SOURCE_PATH = new RegExp(`${escapeRe(SOURCE_ROOT)}/[A-Za-z0-9._-]+/?`, "g");
+
+/**
+ * Absolute paths under the worktree root — `~/orca/workspaces/<project>/<name>/`.
+ *
+ * This arm was missing, and its absence was a live leak rather than a gap. The path
+ * went through `HOME_PATH`, which strips only `/Users/<name>/`, so `assertClean`
+ * then found no `/Users/` left and **passed** a string that still read
+ * `orca/workspaces/<repo>-orca/bradley-ent-1303-x/apps/a.tsx` — publishing the local
+ * worktree layout to a shared ticket. Two path segments are consumed, not one,
+ * because the project directory is as local as the worktree directory.
+ */
+const WORKTREE_PATH = new RegExp(
+  `${escapeRe(WORKTREE_ROOT)}/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/?`,
   "g",
 );
 
@@ -72,8 +88,12 @@ const BARE_COLOR_REFERENCES: RegExp[] = [
  * edit on someone else's ticket.
  */
 export function scrubOutbound(text: string): Scrubbed {
+  // Worktree and source paths first, both before HOME_PATH: stripping
+  // `/Users/<name>/` would destroy the prefix these two match on, which is exactly
+  // how a worktree path used to survive as a half-stripped relative one.
   let out = text
     .replace(COLORED_REPO, "$1")
+    .replace(WORKTREE_PATH, "")
     .replace(SOURCE_PATH, "")
     .replace(HOME_PATH, "");
 
@@ -86,14 +106,20 @@ export function scrubOutbound(text: string): Scrubbed {
 /** Throw if any local-only identity survives. Exported for tests and for
  *  asserting on the way out as well as the way in. */
 export function assertClean(text: string): void {
-  const leftoverColored = text.match(new RegExp(`\\b(?:${REPO_NAME})-(?:${COLORS})\\b`, "i"));
+  const leftoverColored = text.match(new RegExp(`\\b(?:${REPO_NAME})-(?:${SUFFIXES})\\b`, "i"));
   if (leftoverColored) throw new EgressViolation(leftoverColored[0], text);
 
   const leftoverPath = text.match(/\/Users\/[A-Za-z0-9._-]+/);
   if (leftoverPath) throw new EgressViolation(leftoverPath[0], text);
 
-  const sourceRef = text.match(new RegExp(`source/(?:${REPO_NAME}-(?:${COLORS}))`, "i"));
+  const sourceRef = text.match(new RegExp(`source/(?:${REPO_NAME}-(?:${SUFFIXES}))`, "i"));
   if (sourceRef) throw new EgressViolation(sourceRef[0], text);
+
+  // The half-stripped form: no `/Users/` left, so every check above passes, but the
+  // local worktree layout is still spelled out. Anchored on the tail of the worktree
+  // root so it catches the relative remainder, which is the shape that leaked.
+  const worktreeRef = text.match(/\borca\/workspaces\/[A-Za-z0-9._-]+/i);
+  if (worktreeRef) throw new EgressViolation(worktreeRef[0], text);
 
   for (const re of BARE_COLOR_REFERENCES) {
     const hit = text.match(re);

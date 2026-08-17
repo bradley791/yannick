@@ -1,4 +1,5 @@
 import { run, runOut } from "./sh.ts";
+import { permissionModeOf } from "./screen.ts";
 
 /**
  * cmux is used for exactly one thing: jumping to the workspace that already has
@@ -110,8 +111,13 @@ export async function selectWorkspace(ref: string): Promise<{ ok: boolean; error
  */
 export const COMMAND_LIMIT = 1024;
 
-/** Would this command survive the trip to cmux whole? */
-export function fitsInCommand(command: string): boolean {
+/**
+ * Private to this driver. The exported question is `fitsInCommand(cmd, driver)` in
+ * `terminal.ts`; this is the driver enforcing its own limit before it types, which
+ * is the invariant the interface states — a driver that truncates has to say so
+ * rather than run a fragment.
+ */
+function fitsInCommand(command: string): boolean {
   return new TextEncoder().encode(command).length <= COMMAND_LIMIT;
 }
 
@@ -147,52 +153,6 @@ export async function readScreen(ref: string, lines = 24): Promise<string | null
   return runOut(["cmux", "read-screen", "--workspace", ref, "--lines", String(lines)], {
     timeoutMs: 5_000,
   });
-}
-
-/**
- * Is a Claude session on this screen sitting at its prompt, ready for input?
- *
- * Read off real screens rather than guessed. Two things have to be true:
- *
- *  - the **input box** is drawn (`❯`, or `│ >` on older builds) under a footer
- *    hint — "auto mode on (shift+tab to cycle)", "? for shortcuts", and so on.
- *    Without the footer, a bare `❯` could be any shell's prompt character;
- *  - **no interrupt hint.** This is the part that is easy to get wrong: the input
- *    box is drawn *while a turn is running* too, because you can type ahead. The
- *    only on-screen difference is "esc to interrupt", so that is what separates
- *    "waiting for you" from "busy".
- *
- * A false negative just means a new terminal is opened instead. A false positive
- * would type a task into a shell, so the test errs toward saying no.
- */
-export function claudeIsWaiting(screen: string | null): boolean {
-  if (!screen) return false;
-  const prompt = /^\s*(❯|│\s*>)/m.test(screen);
-  const footer = /shift\+tab to cycle|for shortcuts|auto mode|bypass permissions|plan mode/i.test(
-    screen,
-  );
-  const busy = /esc to interrupt/i.test(screen);
-  return prompt && footer && !busy;
-}
-
-/**
- * Which permission mode a Claude session is in, read off its own footer.
- *
- * The footer is where Claude states this ("⏵⏵ auto mode on (shift+tab to
- * cycle)"), and it is the only place the current mode is observable from outside
- * the process — `~/.claude/sessions` carries the mode the transcript last
- * recorded, which is not necessarily the mode it is in now.
- *
- * `null` means no Claude footer was found at all, not "default".
- */
-export function permissionModeOf(screen: string | null): string | null {
-  if (!screen) return null;
-  if (/auto mode on/i.test(screen)) return "auto";
-  if (/plan mode on/i.test(screen)) return "plan";
-  if (/accept edits on/i.test(screen)) return "acceptEdits";
-  if (/bypass(ing)? permissions on/i.test(screen)) return "bypassPermissions";
-  // No "<x> mode on" banner and a prompt is Claude's normal, ask-me-first state.
-  return claudeIsWaiting(screen) ? "default" : null;
 }
 
 /**

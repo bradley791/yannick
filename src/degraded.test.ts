@@ -46,6 +46,7 @@ function snap(over: Partial<Snapshot> = {}): Snapshot {
     linkedPrStates: {},
     requiredChecks: [],
     githubHealth: "ok",
+    orcaReachable: true,
     viewer: "me",
     linearUser: "bradley",
     errors: [],
@@ -261,7 +262,8 @@ describe("no card is manufactured from an absence of information", () => {
   const checkout: Checkout = {
     path: "/src/repo-blue",
     name: "repo-blue",
-    color: "blue",
+    orca: null,
+    gitKnown: true,
     branch: "dev/abc-1134-x",
     dirtyCount: 1,
     untrackedCount: 0,

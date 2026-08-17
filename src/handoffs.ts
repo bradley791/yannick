@@ -2,7 +2,13 @@ import { mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CONFIG_DIR } from "./config.ts";
 import { shellQuote } from "./sh.ts";
-import { owningCheckoutPath, sessionIsWorking, ticketFromText, type Stream } from "./join.ts";
+import {
+  checkoutLabel,
+  sessionIsWorking,
+  ticketFromBranch,
+  ticketFromText,
+  type Stream,
+} from "./join.ts";
 import type { TerminalWindow } from "./terminal.ts";
 import type { Attention } from "./cta/types.ts";
 import type { Snapshot } from "./types.ts";
@@ -169,16 +175,27 @@ export function markDelegated(items: Attention[], ctx: DelegationContext): Atten
     if (now - record.at > HAND_OFF_TTL_MS) handOffs.delete(id);
   }
 
-  // Ticket -> where it is being worked, from cmux's own workspace titles.
+  // Ticket -> where it is being worked, from what the WORKTREE records.
+  //
+  // This used to read the terminal's title, which worked because *we* named every
+  // cmux workspace after the ticket. Under Orca the titles are written by the agent
+  // ("✳ Investigate failing checks on branch"), so `ticketFromText` over them is no
+  // longer a record of intent — it is a regex over prose, and a title that happens
+  // to quote a ticket id would pin a wip chip on the wrong row.
+  //
+  // Three sources instead, all properties of the checkout rather than of a window:
+  //  1. Orca's own Linear link — recorded deliberately, survives a restart;
+  //  2. the branch name, for work started outside yannick;
+  //  3. the worktree's display name, for a worktree you named yourself.
   const byTicket = new Map<string, { checkout: string; lastActivityAt: number | null }>();
-  for (const workspace of ctx.workspaces) {
-    const ticket = ticketFromText(workspace.title);
+  for (const stream of ctx.streams) {
+    if (!sessionIsWorking(stream.session)) continue;
+    const { orca, branch } = stream.checkout;
+    const ticket =
+      orca?.linearIssue ?? ticketFromBranch(branch) ?? ticketFromText(orca?.displayName ?? null);
     if (!ticket) continue;
-    const path = owningCheckoutPath(workspace.directory, ctx.snapshot);
-    const stream = path ? byPath.get(path) : undefined;
-    if (!stream || !sessionIsWorking(stream.session)) continue;
     byTicket.set(ticket, {
-      checkout: stream.checkout.name,
+      checkout: checkoutLabel(stream.checkout),
       lastActivityAt: stream.session!.lastActivityAt,
     });
   }
@@ -197,7 +214,7 @@ export function markDelegated(items: Attention[], ctx: DelegationContext): Atten
           ...item,
           working: {
             checkout:
-              stream?.checkout.name ?? record.checkoutPath.split("/").pop() ?? "a checkout",
+              stream ? checkoutLabel(stream.checkout) : (record.checkoutPath.split("/").pop() ?? "a checkout"),
             lastActivityAt: stream?.session?.lastActivityAt ?? record.at,
           },
         };

@@ -35,6 +35,79 @@ export const CONFIG_DIR =
 export const DEFAULT_REPO = process.env.YANNICK_REPO ?? "owner/repo";
 export const REPO_NAME = DEFAULT_REPO.split("/")[1] ?? DEFAULT_REPO;
 
+/**
+ * Where plain clones live. `~/source` by default, `YANNICK_SOURCE_ROOT` to move it.
+ *
+ * No longer the discovery root — checkouts are git worktrees now, enumerated per
+ * registered repo. This is what remains true of it: the outbound scrubber has to
+ * recognise these paths, and port attribution has to keep resolving services that
+ * are still running in a retired clone.
+ *
+ * It lives here rather than in the collector because the scrubber needs it, and a
+ * scrubber importing from a *collector* was backwards.
+ */
+export const SOURCE_ROOT = process.env.YANNICK_SOURCE_ROOT ?? join(homedir(), "source");
+
+/**
+ * Where the worktrees live: `~/orca/workspaces/<project>/<name>`.
+ *
+ * Only the scrubber needs it. Discovery uses the absolute paths git reports, so
+ * nothing depends on this being right — but a leak does depend on it being present.
+ */
+export const WORKTREE_ROOT =
+  process.env.YANNICK_WORKTREE_ROOT ?? join(homedir(), "orca", "workspaces");
+
+/**
+ * Suffixes that mark a directory as a local-only copy of the repo — `<repo>-blue`,
+ * `<repo>-orca`, …
+ *
+ * Purely an **egress denylist** now. It used to be a discovery input too, back when
+ * parallel clones were the model; retiring them left only this job.
+ *
+ * `orca` is on the list and is not a colour: the canonical checkout really is called
+ * `<repo>-orca`, which is structurally a local-only name like any other. Leaving it
+ * off would have meant this migration introduced the leak the scrubber exists to
+ * stop.
+ *
+ * `YANNICK_LOCAL_SUFFIXES` sets it; `YANNICK_CHECKOUT_SUFFIXES` is honoured as the
+ * old name, the same way `~/.rogo-orch` still wins above.
+ */
+export const LOCAL_SUFFIXES = (
+  process.env.YANNICK_LOCAL_SUFFIXES ??
+  process.env.YANNICK_CHECKOUT_SUFFIXES ??
+  "blue,red,orange,purple,green,orca"
+)
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+/**
+ * The subset of `LOCAL_SUFFIXES` that also reads as a place in prose — "continue in
+ * blue", "the purple checkout".
+ *
+ * Deliberately **not** the same list. A colour used as a location is never anything
+ * but a checkout reference, but `orca` is the name of the tool this runs on, so
+ * "I ran this in Orca" is ordinary prose rather than a leaked directory. Rejecting
+ * it would refuse drafts that say nothing local at all.
+ *
+ * `<repo>-orca` is still caught, by the suffix rule above — that form is unambiguous.
+ */
+export const PLACE_SUFFIXES = LOCAL_SUFFIXES.filter((s) => s !== "orca");
+
+/**
+ * Absolute paths to inspect as checkouts even though no registered repo's
+ * `git worktree list` reports them.
+ *
+ * The escape hatch, for a repo that cannot be registered with Orca. Empty by
+ * default, because the supported answer is `orca repo add` — a fallback discovery
+ * *mode* would resurrect the model this replaced and give two answers to "which
+ * checkouts exist". These carry `orca: null`, like any tree Orca has no record of.
+ */
+export const EXTRA_CHECKOUTS = (process.env.YANNICK_EXTRA_CHECKOUTS ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 export const CONFIG_PATH = join(CONFIG_DIR, "config.json");
 
 /**
@@ -55,6 +128,23 @@ export interface Capabilities {
   commentLinear: boolean;
   /** Reply to a GitHub review thread. Also scrubbed. */
   replyGithub: boolean;
+  /**
+   * `orca worktree create` — a new branch and a new directory, made headlessly.
+   *
+   * The one exception to "the orchestrator opens a terminal and types", and gated
+   * because of what it does beyond `git worktree add`: it runs the repo's own
+   * setup script (`hookSettings.scripts.setup`, `run-by-default`), which is
+   * arbitrary project-defined shell, and it creates a **branch** — shared namespace
+   * the moment it is pushed.
+   *
+   * What makes it defensible at all is that it is *additive*: it touches no
+   * existing tree, appears in Orca's UI the moment it lands, and `orca worktree rm`
+   * undoes it. Every destructive verb — switch, stash, rebase, push, merge — is
+   * still typed where you can see it.
+   *
+   * False by default, like the rest. With it off, yannick hands you the command.
+   */
+  createWorktree: boolean;
 }
 
 export const DEFAULT_CAPABILITIES: Capabilities = {
@@ -63,6 +153,7 @@ export const DEFAULT_CAPABILITIES: Capabilities = {
   resolveConflicts: false,
   commentLinear: false,
   replyGithub: false,
+  createWorktree: false,
 };
 
 export interface Config {

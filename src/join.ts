@@ -1,6 +1,6 @@
 import { DEFAULT_REPO } from "./config.ts";
 import { collectSessions } from "./collect/sessions.ts";
-import { collectCheckouts, collectPortBlocks } from "./collect/repos.ts";
+import { attributionRoots, collectCheckouts, collectPortBlocks } from "./collect/repos.ts";
 import { collectGraphite } from "./collect/graphite.ts";
 import { collectPullRequests, fetchPrStates } from "./collect/github.ts";
 import { collectLinear, collectLinearByIdentifiers } from "./collect/linear.ts";
@@ -38,11 +38,12 @@ export async function collectSnapshot(): Promise<Snapshot> {
   // Checkouts and Linear feed PR discovery (local branches and linked PR
   // numbers are the handles that survive a flaky search index), so they go
   // first; everything independent overlaps with them.
-  const [sessions, checkoutsResult, ports, linear] = await Promise.all([
+  const [sessions, checkoutsResult, ports, linear, extraRoots] = await Promise.all([
     collectSessions(),
     collectCheckouts(),
     collectPortBlocks(),
     collectLinear(),
+    attributionRoots(),
   ]);
 
   const repo =
@@ -86,7 +87,8 @@ export async function collectSnapshot(): Promise<Snapshot> {
     collectedAt: Date.now(),
     sessions: sessions.sessions,
     checkouts: checkoutsResult.checkouts,
-    portBlocks: resolvePortOwnership(ports.portBlocks, checkoutsResult.checkouts),
+    portBlocks: resolvePortOwnership(ports.portBlocks, checkoutsResult.checkouts, extraRoots),
+    orcaReachable: checkoutsResult.orcaReachable,
     pullRequests: github.pullRequests,
     graphite: graphite.graphite,
     issues: linear.issues,
@@ -122,8 +124,16 @@ export async function collectSnapshot(): Promise<Snapshot> {
 export function resolvePortOwnership(
   blocks: PortBlock[],
   checkouts: Checkout[],
+  /**
+   * Directories that may own a port without being in the queue — see
+   * `attributionRoots`. Retiring the parallel clones from discovery would otherwise
+   * make a service still running in one unattributable, and an unattributable
+   * listener reads as "not contended" two lines below. The warning would vanish
+   * exactly when a leftover instance is most likely.
+   */
+  extraRoots: string[] = [],
 ): PortBlock[] {
-  const paths = checkouts.map((c) => c.path);
+  const paths = [...checkouts.map((c) => c.path), ...extraRoots];
 
   return blocks.map((block) => {
     const listeners = block.listeners.map((l) => ({
@@ -174,10 +184,15 @@ export function buildStreams(snapshot: Snapshot): Stream[] {
       checkout,
       session: session ?? null,
       otherSessions: rest,
-      // Three sources, cheapest first. Graphite-generated branch names carry no
-      // key, and their PR titles often don't either — but Linear attaches the PR
-      // to its issue, so that link is the authoritative fallback.
+      // Four sources, most reliable first. Orca's own link leads because it is
+      // *recorded* rather than inferred — and because it is the only one that
+      // survives the worktree naming: `orca worktree create` prefixes the git user
+      // and flattens slashes, so `bradley791/bradley-ent-1303-x` defeats
+      // `ticketFromBranch`, which needs the key to follow a `/`. Graphite-generated
+      // names carry no key at all, and their PR titles often don't either — but
+      // Linear attaches the PR to its issue, so that link is the last fallback.
       ticket:
+        checkout.orca?.linearIssue ??
         ticketFromBranch(checkout.branch) ??
         ticketFromText(pr?.title ?? null) ??
         ticketFromLinkedPr(pr?.number, snapshot),
@@ -283,6 +298,27 @@ export function ticketFromBranch(branch: string | null): string | null {
   const key = match[1]!.toUpperCase();
   if (NOT_TEAM_KEYS.has(key)) return null;
   return `${key}-${match[2]}`;
+}
+
+/**
+ * What to call a checkout in prose.
+ *
+ * Orca's label beats the directory basename, because under the worktree model the
+ * basename is a *branch slug*: `08-14-fix_metering_capture_openai_cache_writes_on_
+ * the_crm_autofill_path` is 66 characters, and it went into headlines, refusal
+ * messages and a table column that used to hold `repo-green`.
+ *
+ * Falls back to the basename for a tree Orca has no record of, which is the
+ * externally-created case — there is nothing better to call it.
+ *
+ * Still LOCAL DISPLAY ONLY: `displayName` is as local as the directory was.
+ */
+export function checkoutLabel(checkout: Checkout): string {
+  // Every repo's canonical checkout is called "main" by Orca, so using that label
+  // put four indistinguishable `main` rows in the streams table. The directory
+  // basename is the repo there, and unique — which is what it always was.
+  if (checkout.orca?.isMain) return checkout.name;
+  return checkout.orca?.displayName || checkout.name;
 }
 
 /**

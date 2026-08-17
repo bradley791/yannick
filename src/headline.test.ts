@@ -62,6 +62,7 @@ const snap = (prs: PullRequest[]): Snapshot => ({
   linkedPrStates: {},
   requiredChecks: [],
   githubHealth: "ok",
+  orcaReachable: true,
   viewer: "me",
   linearUser: "bradley",
   errors: [],
@@ -162,7 +163,8 @@ describe("a row says when something is working on it", () => {
   const checkout = (over: Partial<Checkout> = {}): Checkout => ({
     path: "~/source/repo-purple",
     name: "repo-purple",
-    color: "purple",
+    orca: null,
+    gitKnown: true,
     branch: BRANCH,
     dirtyCount: 0,
     untrackedCount: 0,
