@@ -318,7 +318,12 @@ export function checkoutLabel(checkout: Checkout): string {
   // put four indistinguishable `main` rows in the streams table. The directory
   // basename is the repo there, and unique — which is what it always was.
   if (checkout.orca?.isMain) return checkout.name;
-  return checkout.orca?.displayName || checkout.name;
+  const label = checkout.orca?.displayName?.trim();
+  // A worktree created from a pasted link keeps the URL as its display name, and a
+  // 70-character Graphite URL in the checkout column reads as a broken cell. The
+  // directory is derived from the branch, which is the useful thing anyway.
+  if (!label || /^https?:\/\//i.test(label)) return checkout.name;
+  return label;
 }
 
 /**

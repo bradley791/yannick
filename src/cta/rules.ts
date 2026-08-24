@@ -1,7 +1,13 @@
 import { DEFAULT_REPO } from "../config.ts";
 import type { LinearIssue, PullRequest, Snapshot } from "../types.ts";
 import { checkoutLabel, resolveTicketForPr, sessionIsWorking, type Stream } from "../join.ts";
-import { driftSteps, findDrift, unstartedIssues, type Drift } from "../reconcile.ts";
+import {
+  driftSteps,
+  findDrift,
+  unstartedIssues,
+  type Drift,
+  type DriftKind,
+} from "../reconcile.ts";
 import { graphitePrUrl, stackRoot } from "../collect/graphite.ts";
 import {
   DEFAULT_WEIGHTS,
@@ -617,15 +623,28 @@ export function deriveAttention(
   // --- Drift -------------------------------------------------------------
   //
   // Drift where the only move is *telling Linear about it* — a ticket in the wrong
-  // state, a ticket with nothing to show — no longer earns a queue row. It is
-  // bookkeeping, not a blocker: nothing is waiting on it, and "Post status update
-  // on a ticket" sitting among real work is a chore the board invented.
+  // state, a ticket with nothing to show, a PR or branch carrying no ticket
+  // reference — no longer earns a queue row. It is bookkeeping, not a blocker:
+  // nothing is waiting on it, and "Post status update on a ticket" or "Link a
+  // ticket to #48134" sitting among real work is a chore the board invented.
+  // Plenty of branches are deliberately ticketless, so that row was mostly wrong
+  // as well as unasked-for.
   //
   // It is not lost. Every drift still shows in the **Drift** panel, which is where
   // a discrepancy between the three systems belongs, so the queue row was pure
   // duplication of something already on screen.
+  //
+  // `branch-checked-out-twice` is the one that stays: two trees on one branch is a
+  // live hazard — the second to commit rebases over its own work — not a record to
+  // tidy up.
+  const BOOKKEEPING: DriftKind[] = [
+    "ticket-stale-vs-pr",
+    "ticket-no-branch",
+    "branch-no-ticket",
+    "pr-no-ticket",
+  ];
   for (const d of findDrift(snapshot, streams)) {
-    if (d.kind === "ticket-stale-vs-pr" || d.kind === "ticket-no-branch") continue;
+    if (BOOKKEEPING.includes(d.kind)) continue;
     const issue = d.ticket ? issuesByKey.get(d.ticket) : undefined;
     items.push(
       make({

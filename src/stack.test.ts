@@ -10,6 +10,7 @@ const pr = (number: number, branch: string, base: string): PullRequest => ({
   title: `t${number}`,
   url: `https://github.com/o/r/pull/${number}`,
   graphiteUrl: `https://app.graphite.com/github/pr/o/r/${number}`,
+  headRepo: "o/r",
   repo: "o/r",
   branch,
   base,

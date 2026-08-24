@@ -68,7 +68,18 @@ describe("no credentials in the repo", () => {
 
 describe("no state files in the repo", () => {
   // These are generated, they describe real work, and they belong in ~/.yannick.
-  const STATE = ["narrate-cache.json", "dismissed.json", "server.pid", "server.log", "env"];
+  const STATE = [
+    "narrate-cache.json",
+    "dismissed.json",
+    "server.pid",
+    "server.log",
+    "env",
+    // The watcher's memory and its record of what it did unattended. The log names
+    // branches and PR numbers; the state file names every stack it has looked at.
+    "watch.json",
+    "watch.log",
+    "watch.off",
+  ];
 
   test("no copy of the state directory's contents", () => {
     const found = FILES.map(rel).filter((f) => STATE.includes(f.split("/").pop() ?? ""));
@@ -77,6 +88,11 @@ describe("no state files in the repo", () => {
 
   test("no parked hand-off prompts", () => {
     expect(FILES.map(rel).filter((f) => f.endsWith(".task"))).toEqual([]);
+  });
+
+  // Agent transcripts, which quote the conflicting code verbatim.
+  test("no captured agent logs", () => {
+    expect(FILES.map(rel).filter((f) => f.endsWith(".agent.log"))).toEqual([]);
   });
 });
 

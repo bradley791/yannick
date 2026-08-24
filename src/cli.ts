@@ -13,6 +13,15 @@ import { actionablePrNumbers, deriveAttention } from "./cta/rules.ts";
 import { findBlocked } from "./blocked.ts";
 import { narrate } from "./cta/narrate.ts";
 import { loadConfig } from "./config.ts";
+import { unlink } from "node:fs/promises";
+import {
+  KILL_SWITCH_PATH,
+  loadState,
+  readLog,
+  saveState,
+  tick,
+  killSwitchOn,
+} from "./watch.ts";
 import {
   clearDismissed,
   dismiss,
@@ -34,6 +43,10 @@ Usage
   yannick dismiss <id>     hide an item from the queue for good
   yannick undismiss <id>   bring it back
   yannick dismissed        list what is hidden (--clear to unhide all)
+  yannick watch            the background conflict watcher: state and history
+  yannick watch on|off     pause or resume it (a file, so a wedged server obeys)
+  yannick watch --once     run one pass now (--dry-run to look without acting)
+  yannick watch --resume   clear the circuit breaker after a failure
 
 Flags
   --all                      show the whole queue, not just the top 7
@@ -208,6 +221,9 @@ async function main(): Promise<number> {
       process.stdout.write(`${renderPortBlocks(snapshot.portBlocks)}\n`);
       break;
     }
+    case "watch": {
+      return await watchCommand(positional[1], args, snapshot);
+    }
     default: {
       process.stderr.write(`unknown command: ${cmd}\n\n${HELP}`);
       return 2;
@@ -226,3 +242,105 @@ async function main(): Promise<number> {
 // Set exitCode rather than calling process.exit(): a large `--json` payload is
 // written asynchronously, and exiting outright truncates it mid-write.
 process.exitCode = await main();
+
+/**
+ * The watcher, from a terminal.
+ *
+ * Deliberately answers without the server: the state and the log are files, and the
+ * one time you most want to know what an unattended agent has been doing is when
+ * something is wrong with the process that was running it.
+ */
+async function watchCommand(
+  sub: string | undefined,
+  args: string[],
+  snapshot: Awaited<ReturnType<typeof collectSnapshot>>,
+): Promise<number> {
+  if (sub === "off" || sub === "on") {
+    const paused = sub === "off";
+    if (paused) await Bun.write(KILL_SWITCH_PATH, "paused from the CLI\n");
+    else await unlink(KILL_SWITCH_PATH).catch(() => {});
+    process.stdout.write(`watcher ${paused ? "paused" : "resumed"}\n`);
+    return 0;
+  }
+
+  if (args.includes("--resume")) {
+    const state = await loadState();
+    if (!state.breaker) {
+      process.stdout.write("breaker is not open\n");
+      return 0;
+    }
+    await saveState({ ...state, breaker: null });
+    process.stdout.write(`breaker cleared (was: ${state.breaker.reason})\n`);
+    return 0;
+  }
+
+  const config = await loadConfig();
+  if (args.includes("--once")) {
+    // Forcing dry-run is allowed here; going live from a flag is not. Turning this
+    // loose stays a decision made in a config file.
+    if (args.includes("--dry-run")) process.env.YANNICK_WATCH_DRY_RUN = "1";
+    const status = await tick({ getSnapshot: async () => snapshot });
+    process.stdout.write(`${renderWatch(status, await readLog())}\n`);
+    return 0;
+  }
+
+  const { watchStatus } = await import("./watch.ts");
+  const status = watchStatus();
+  process.stdout.write(
+    `${renderWatch(
+      {
+        ...status,
+        enabled: config.capabilities.resolveConflicts,
+        dryRun: config.watch.dryRun,
+        paused: killSwitchOn(),
+      },
+      await readLog(),
+    )}\n`,
+  );
+  return 0;
+}
+
+function renderWatch(
+  status: Awaited<ReturnType<typeof tick>>,
+  log: Awaited<ReturnType<typeof readLog>>,
+): string {
+  const lines: string[] = [];
+  const state = !status.enabled
+    ? "off — resolveConflicts not granted"
+    : status.paused
+      ? "paused — watch.off is present"
+      : status.breaker
+        ? `halted — ${status.breaker.reason}`
+        : status.dryRun
+          ? "dry run — looking, not acting"
+          : status.working
+            ? `working on ${status.working.branch}`
+            : "idle";
+
+  lines.push(`  resolve-conflicts   ${state}`);
+  if (status.detail && !status.working) lines.push(dim(`  ${status.detail}`));
+
+  for (const c of status.candidates) {
+    const bits = [
+      `${c.paths.length} file(s)`,
+      `seen ${c.sightings}x/${c.threshold}`,
+      ...(c.resets ? [`reset ${c.resets}x`] : []),
+      c.attempts ? `tried ${c.attempts}x${c.lastOutcome ? ` (${c.lastOutcome})` : ""}` : "never tried",
+    ];
+    lines.push(`    #${c.rootPr} ${c.branch}  ${bits.join(", ")}`);
+    // The URL on its own line, the way `yannick prs` prints one: a number you have
+    // to go and look up is most of the work of finding it.
+    if (c.rootUrl) lines.push(dim(`      ${c.rootUrl}`));
+  }
+
+  if (log.length) {
+    lines.push("", `  last ${log.length} run(s)`);
+    for (const line of log) {
+      const when = new Date(line.at).toLocaleString();
+      const secs = line.durationMs ? `${Math.round(line.durationMs / 1000)}s` : "";
+      lines.push(`    ${when}  ${line.outcome.padEnd(10)} #${line.rootPr} ${line.branch} ${secs}`);
+    }
+  }
+
+  return lines.join("\n");
+}

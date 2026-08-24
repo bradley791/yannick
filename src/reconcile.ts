@@ -31,7 +31,6 @@ export function findDrift(snapshot: Snapshot, streams: Stream[]): Drift[] {
   // Every rule here reasons about what is MISSING, so all of them are unsound
   // on an incomplete PR list. Silence beats invention.
   if (snapshot.githubHealth === "failed") return drift;
-  const issuesByKey = new Map(snapshot.issues.map((i) => [i.identifier, i]));
   const myPrs = snapshot.pullRequests.filter((p) => p.role === "mine");
 
   // Tickets in a started state with no branch anywhere — either not really
@@ -100,9 +99,19 @@ export function findDrift(snapshot: Snapshot, streams: Stream[]): Drift[] {
     if (!stream.checkout.branch) continue;
     if (stream.checkout.branch === "main") continue;
     if (stream.ticket) continue;
-    // Only worth flagging where there is real activity to account for.
-    const active = stream.session !== null || stream.checkout.dirtyCount > 0 || stream.pr;
-    if (!active) continue;
+    // Only once there is a PR.
+    //
+    // A branch with no PR has been proposed to nobody, so a missing ticket costs
+    // nothing yet. The old test — a session, or uncommitted files, or a PR — was
+    // written when a checkout meant one of five long-lived clones. Under the
+    // worktree model every scratch tree is a checkout (an investigation, a spike,
+    // a branch someone handed you), each with a session sitting in it, so it fired
+    // permanently on trees that will never have a ticket and never should.
+    //
+    // What this gives up: uncommitted work on a ticketless branch with no PR.
+    // Streams still reports that as a dirty count, which is the honest place for
+    // it — a row that cannot be cleared is not a call to action.
+    if (!stream.pr) continue;
     drift.push({
       kind: "branch-no-ticket",
       checkoutPath: stream.checkout.path,
@@ -144,10 +153,21 @@ export function findDrift(snapshot: Snapshot, streams: Stream[]): Drift[] {
   const alreadyCovered = new Set(
     drift.filter((d) => d.kind === "branch-no-ticket" && d.pr).map((d) => d.pr),
   );
+  // Every PR Linear has attached to SOME issue, yours or not.
+  //
+  // `snapshot.issues` alone was the bug. That list holds only the tickets
+  // assigned to you and still open, so the moment ENT-572 was marked Done its
+  // nine still-open PRs all read as ticketless in the same collect — nine drift
+  // rows produced by one state change, none of them true. The attachments never
+  // went anywhere; the issue moved to `referencedIssues`, which is what that list
+  // is for. `rules.ts` has merged both since it was written, for this reason.
+  const attachedPrs = new Set(
+    [...snapshot.referencedIssues, ...snapshot.issues].flatMap((i) => i.prNumbers),
+  );
   for (const pr of myPrs) {
     if (ticketFromBranch(pr.branch) ?? ticketFromText(pr.title)) continue;
     // A Linear attachment counts as a reference: the link exists, just not in git.
-    if (snapshot.issues.some((i) => i.prNumbers.includes(pr.number))) continue;
+    if (attachedPrs.has(pr.number)) continue;
     if (alreadyCovered.has(pr.number)) continue;
     drift.push({
       kind: "pr-no-ticket",

@@ -115,3 +115,45 @@ export function stackRoot(prNumber: number, prs: PullRequest[]): number {
   }
 }
 
+
+/**
+ * Every open PR in this PR's stack — down toward main AND up through children.
+ *
+ * `stackRoot()` answers "which stack is this", walking one direction. That is
+ * enough to *group* rows, and nowhere near enough to decide whether something may
+ * be written to: `gt submit --stack` force-pushes the branches **above** the one
+ * being fixed as well as the ones below it. A watcher that checked ownership only
+ * downstack would happily rewrite a colleague's branch stacked on top of yours.
+ *
+ * Returned root first, then in breadth order, so a caller can report "the offending
+ * branch" in the order a human reads the stack.
+ */
+export function stackMembers(prNumber: number, prs: PullRequest[]): PullRequest[] {
+  const byBranch = new Map(prs.map((p) => [p.branch, p]));
+  const children = new Map<string, PullRequest[]>();
+  for (const p of prs) {
+    const siblings = children.get(p.base) ?? [];
+    siblings.push(p);
+    children.set(p.base, siblings);
+  }
+
+  const start = prs.find((p) => p.number === prNumber);
+  if (!start) return [];
+
+  const seen = new Set<number>([start.number]);
+  const queue = [start];
+  while (queue.length) {
+    const current = queue.shift() as PullRequest;
+    const parent = byBranch.get(current.base);
+    for (const next of [...(parent ? [parent] : []), ...(children.get(current.branch) ?? [])]) {
+      if (seen.has(next.number)) continue;
+      seen.add(next.number);
+      queue.push(next);
+    }
+  }
+
+  const root = stackRoot(prNumber, prs);
+  return [...seen]
+    .map((n) => prs.find((p) => p.number === n) as PullRequest)
+    .sort((a, b) => (a.number === root ? -1 : b.number === root ? 1 : a.number - b.number));
+}

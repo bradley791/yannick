@@ -28,6 +28,7 @@ const pullRequest = (over: Partial<PullRequest> = {}): PullRequest => ({
   title: TITLE,
   url: "https://github.com/o/r/pull/1012",
   graphiteUrl: "https://app.graphite.com/github/pr/o/r/1012",
+  headRepo: "o/r",
   repo: "o/r",
   branch: "dev/abc-1137-the feature-externalid",
   base: "main",

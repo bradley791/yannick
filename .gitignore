@@ -24,6 +24,9 @@ bun.lockb
 .yannick/
 narrate-cache.json
 dismissed.json
+watch.json
+watch.log
+watch.off
 server.pid
 server.log
 *.task

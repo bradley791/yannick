@@ -133,12 +133,11 @@
   .body::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
 
   #queue { grid-area: queue; }
-  /* Flex rather than fixed grid rows: Streams takes the slack, and a collapsed
+  /* Flex rather than fixed grid rows: Blocked takes the slack, and a collapsed
      panel shrinks to its header instead of holding empty space open. */
   .side { grid-area: side; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
   .side > .panel { flex: 0 0 auto; }
-  .side > .grow { flex: 1 1 auto; }
-  /* Streams and Blocked are the two lists that grow; the rest size to content. */
+  /* Blocked is the one list that grows; the rest size to content. */
   #blocked-panel { flex: 1 1 auto; min-height: 84px; }
 
   /* ---- collapsible panels (native <details>) ---- */
@@ -227,6 +226,15 @@
   }
   .part button:hover { border-color: var(--acc); color: var(--acc); }
 
+  /* The watcher's pause control. Same restraint as .part button: it is a safety
+     valve, not the panel's call to action. */
+  #agents button {
+    float: right; font: inherit; font-size: 10px; cursor: pointer;
+    background: none; color: var(--mute);
+    border: 1px solid var(--line); border-radius: 4px; padding: 0 5px;
+  }
+  #agents button:hover { border-color: var(--acc); color: var(--acc); }
+
   .acts { display: flex; gap: 4px; align-items: center; white-space: nowrap; }
   .acts a, .acts button {
     font: inherit; font-size: 10.5px; text-decoration: none; cursor: pointer;
@@ -265,6 +273,12 @@
   @media (prefers-reduced-motion: reduce) { .wip i { animation: none; } }
   .ref a { color: var(--faint); }
   .ref a:hover { color: var(--acc); text-decoration: underline; }
+  /* A PR number is the identifier you act on, so it reads as a link even inside a
+     deliberately muted metadata line. The rest of the line stays faint: the point
+     of `.ref a` being quiet is that a reference is not a call to action, and a
+     number you cannot click is not a reference at all. */
+  .ref a.num { color: var(--acc); }
+  .ref a.num:hover { text-decoration: underline; }
   /* 1–10 importance. Colour tracks the number so the eye sorts before reading. */
   .rank {
     font-family: var(--mono); font-size: 12px; font-weight: 700;
@@ -342,11 +356,6 @@
   </section>
 
   <div class="side">
-    <section class="panel grow">
-      <h2>Streams <span class="n" id="streams-n"></span></h2>
-      <div class="body"><table id="streams"></table></div>
-    </section>
-
     <!-- The complement to Next: Next is what he can act on, this is what he is
          waiting on other people for. -->
     <section class="panel" id="blocked-panel">
@@ -373,6 +382,14 @@
       </summary>
       <div class="body"><table id="tickets"></table></div>
     </details>
+
+    <!-- The one thing here that acts with nobody watching, so it says what it is
+         doing while it does it. An agent that force-pushes must never be visible
+         only in a log you have to go and find. -->
+    <section class="panel" id="agents-panel">
+      <h2>Background agents <span class="n" id="agents-n"></span></h2>
+      <div class="body" id="agents"></div>
+    </section>
 
     <section class="panel" id="mismatch-panel">
       <h2>Doesn't add up <span class="n" id="drift-n"></span></h2>
@@ -666,44 +683,6 @@ function renderQueue(queue, workspaces) {
   }).join("");
 }
 
-function prCell(pr, stack) {
-  const bits = [];
-  if (pr) {
-    bits.push(`<a href="${esc(pr.graphiteUrl || pr.url)}" target="_blank" rel="noopener" title="Open in Graphite">#${pr.number}</a>`);
-    if (pr.ci === "FAILURE" || pr.ci === "ERROR") bits.push('<span class="bad">✗</span>');
-    else if (pr.ci === "SUCCESS") bits.push('<span class="ok">✓</span>');
-    else if (pr.ci === "PENDING") bits.push('<span class="faint">…</span>');
-    if (pr.reviewDecision === "APPROVED") bits.push('<span class="ok">appr</span>');
-    // "behind" never blocks a merge in this repo, so it is not shown.
-    if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") {
-      bits.push('<span class="bad">CONF</span>');
-    }
-    const owed = (pr.unresolvedThreads || []).filter((t) => t.owed === "me").length;
-    if (owed) bits.push(`<span class="bad">${owed}◀</span>`);
-  }
-
-  return bits.join(" ") || '<span class="faint">—</span>';
-}
-
-function renderStreams(streams, workspaces) {
-  $("streams-n").textContent = streams.length;
-  $("streams").innerHTML =
-    `<thead><tr><th>checkout</th><th>ticket</th><th>branch</th><th>sess</th><th>last</th><th>local</th><th>pr</th><th></th></tr></thead><tbody>` +
-    streams.map((s) => {
-      const c = s.checkout, sess = s.session;
-      return `<tr>
-        <td class="name" title="${esc(c.path)}">${esc(checkoutLabel(c))}</td>
-        <td class="mono">${s.ticket ? esc(s.ticket) : '<span class="faint">—</span>'}</td>
-        <td class="mono trunc" title="${esc(c.branch || "")}">${esc(c.branch || "detached")}</td>
-        <td>${sess ? `<span class="pill ${esc(sess.status)}">${esc(sess.status)}</span>` : '<span class="faint">—</span>'}</td>
-        <td class="faint mono">${sess ? esc(relTime(sess.lastActivityAt)) : "—"}</td>
-        <td class="mono">${c.dirtyCount ? `<span class="bad">${c.dirtyCount}●</span>` : '<span class="faint">—</span>'}</td>
-        <td class="mono">${prCell(s.pr, s.stack)}</td>
-        <td><button data-jump="${esc(c.path)}" title="${workspaces[c.path] ? `Open in ${term()}` : "Copy a cd command"}" style="font-size:10px;padding:0 5px;background:none;border:1px solid var(--line);border-radius:4px;color:var(--mute);cursor:pointer">${workspaces[c.path] ? esc(term()) : "cd"}</button></td>
-      </tr>`;
-    }).join("") + "</tbody>";
-}
-
 function renderTickets(issues, streams) {
   $("tickets-n").textContent = issues.length;
   if (!issues.length) {
@@ -800,6 +779,133 @@ function renderDrift(drift) {
     : '<div class="empty">Everything lines up.</div>';
 }
 
+/**
+ * The background agents panel.
+ *
+ * An off watcher must LOOK off rather than be absent: a missing row reads as
+ * "nothing to do" when the truth is "not running", which is exactly the confusion
+ * the rest of this board exists to prevent. So every state gets a line.
+ *
+ * Built as a list even though there is one agent today, because a second one should
+ * be a new row rather than a new panel.
+ */
+function renderAgents(watch) {
+  const status = (watch && watch.status) || null;
+  const log = (watch && watch.log) || [];
+  if (!status) {
+    $("agents-n").textContent = "";
+    $("agents").innerHTML = '<div class="empty">No watcher running.</div>';
+    return;
+  }
+
+  const working = status.working;
+  $("agents-n").textContent = working ? "1" : "";
+
+  let state;
+  let cls = "faint";
+  if (!status.enabled) state = "off · capability not granted";
+  else if (status.paused) state = "paused";
+  else if (status.breaker) { state = "halted · " + status.breaker.reason; cls = "bad"; }
+  else if (working) { state = "working " + since(working.since); cls = ""; }
+  else if (status.dryRun) state = "dry run · looking, not acting";
+  // "idle" alone read as "nothing to do" on a panel whose whole point is that it
+  // WILL act unattended. Say so, and say when it next looks.
+  else state = status.nextTickAt
+    ? "live · will act · next scan " + relative(status.nextTickAt)
+    : "live · will act";
+
+  const target = working
+    ? `${prLink(working.rootPr, working.rootUrl)} <span class="mono faint">${esc(short(working.branch))}</span>`
+    : "";
+
+  const pause = `<button data-watch-pause="${status.paused ? "off" : "on"}" title="${
+    status.paused ? "Let the watcher run again" : "Stop the watcher without restarting anything"
+  }">${status.paused ? "resume" : "pause"}</button>`;
+
+  const rows = [
+    `<div class="line"><span class="mono">resolve-conflicts</span>
+      &nbsp;<span class="${cls}">${esc(state)}</span> ${target}
+      <span style="float:right">${pause}</span></div>`,
+  ];
+
+  // What it can see but is not acting on. This is the half that would otherwise be
+  // invisible, and it is the half worth reading.
+  for (const c of status.candidates || []) {
+    const ready = c.sightings >= c.threshold;
+    const parts = [
+      `<span title="${esc(c.paths.join("\n"))}">${c.paths.length} file${c.paths.length === 1 ? "" : "s"}</span>`,
+      `<span title="Consecutive scans that found this exact conflict. ${c.threshold} are needed before it may act."
+        class="${ready ? "" : "faint"}">seen ${c.sightings}×/${c.threshold}</span>`,
+    ];
+    // The number that explains the behaviour. A count that keeps restarting looks
+    // like progress; saying how often it restarted is the only way to tell.
+    if (c.resets) {
+      parts.push(`<span class="bad" title="The conflict's identity is branch+head+base, so every time the base branch moves the count starts over. It has restarted ${c.resets} time(s) — if that keeps happening faster than the scan interval, it can never reach ${c.threshold}.">reset ${c.resets}×</span>`);
+    }
+    parts.push(
+      c.attempts
+        ? `<span title="Resolution runs attempted so far.">tried ${c.attempts}×${c.lastOutcome ? " · " + esc(c.lastOutcome) : ""}</span>`
+        : `<span class="faint" title="No resolution run has ever been started for this conflict.">never tried</span>`,
+    );
+    rows.push(`<div class="ref" style="margin-left:12px">${prLink(c.rootPr, c.rootUrl)} ${esc(short(c.branch))}
+      · ${parts.join(" · ")}</div>`);
+  }
+  // Only worth a line when it says something the state line did not — "off" and
+  // "paused" already explain themselves, and repeating them reads as two problems.
+  // Previously suppressed whenever the state line "explained itself", which meant
+  // the one line saying WHY nothing is happening disappeared in exactly the states
+  // where you most want it. Now it is always shown, labelled as a reason, because
+  // `decide` returns the FIRST failing rung — it is a reason, not the reason.
+  const explained = !status.enabled || status.paused || status.breaker;
+  if (status.detail && !working && !explained) {
+    rows.push(`<div class="ref" style="margin-left:12px"><span class="faint">holding —</span>
+      ${esc(status.detail)}<span class="faint" title="The gates are checked in order and the first failure is reported, so clearing this one may reveal another.">, first of any others</span></div>`);
+  }
+
+  if (log.length) {
+    const open = expanded.has("watch-log");
+    rows.push(`<div class="sub"><button class="parts-toggle" data-expand="watch-log"
+      title="${open ? "Hide" : "Show"} what it has done">${log.length} run${log.length === 1 ? "" : "s"} ${open ? "▾" : "▸"}</button></div>`);
+    if (open) {
+      rows.push(log.map((l) => `<div class="part">
+        <span class="mono faint">${esc(time(l.at))}</span>
+        <span class="title" title="${esc(l.detail || "")}">${esc(short(l.branch))}</span>
+        <span class="${l.outcome === "resolved" ? "ok" : l.outcome === "would-act" ? "faint" : "bad"}">${esc(l.outcome)}</span>
+        <span class="faint">${l.durationMs ? Math.round(l.durationMs / 1000) + "s" : ""}</span>
+      </div>`).join(""));
+    }
+  }
+
+  $("agents").innerHTML = rows.join("");
+}
+
+/**
+ * Branch names are long and this panel is narrow, so the middle goes.
+ *
+ * Not the head: these are Graphite-generated names like
+ * `08-10-feat_credits_add_an_org_setting_for_member_limit…`, where the front says
+ * what the branch is and the tail alone is unrecognisable.
+ */
+function short(branch) {
+  const b = String(branch || "");
+  if (b.length <= 44) return b;
+  return b.slice(0, 30) + "…" + b.slice(-13);
+}
+
+function time(ms) {
+  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function since(ms) {
+  const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  return mins < 1 ? "just now" : mins + "m";
+}
+
+function relative(ms) {
+  const mins = Math.round((ms - Date.now()) / 60000);
+  return mins <= 0 ? "now" : "in " + mins + "m";
+}
+
 function renderPorts(blocks) {
   const list = blocks || [];
   $("ports-n").textContent = list.length || "";
@@ -855,18 +961,17 @@ function term() {
 }
 
 /**
- * What to call a checkout. Mirrors `checkoutLabel` in join.ts — kept in step with it
- * deliberately, since the CLI and this table should not name the same tree
- * differently.
+ * A PR number, as a link when we know where it points.
  *
- * Orca's label beats the directory, because a worktree's basename is a branch slug:
- * `08-14-fix_metering_capture_openai_cache_writes_on_the_crm_autofill_path` is 66
- * characters. The exception is the canonical checkout, which Orca calls "main" in
- * every repo — the directory is the repo there, and unique.
+ * The watcher panel used to print a bare `#45367`. It is the one panel whose whole
+ * job is reporting work you would not otherwise see, so making its only identifier
+ * unclickable meant reading a number and then going to find it by hand.
  */
-function checkoutLabel(c) {
-  if (c.orca?.isMain) return c.name;
-  return c.orca?.displayName || c.name;
+function prLink(number, url) {
+  const label = `#${number}`;
+  return url
+    ? `<a class="num" href="${esc(url)}" target="_blank" rel="noopener">${esc(label)}</a>`
+    : `<span class="num">${esc(label)}</span>`;
 }
 
 /** Warnings the last collect produced, and whether the list is open. */
@@ -949,7 +1054,7 @@ function render() {
       `<div class="empty"><b>Orca is not answering.</b><br>` +
       `The checkout list is unknown, so nothing is shown rather than shown as empty.<br>` +
       `Start it with <code>orca open</code>, then refresh.</div>`;
-    for (const id of ["streams", "blocked", "mq", "drift", "ports", "hiddenslot", "tickets"]) {
+    for (const id of ["blocked", "mq", "drift", "ports", "hiddenslot", "tickets"]) {
       const el = $(id);
       if (el) el.innerHTML = "";
     }
@@ -972,12 +1077,12 @@ function render() {
     // Pure view state — re-render, never re-fetch.
     toggle.addEventListener("click", () => { showHidden = !showHidden; render(); });
   }
-  renderStreams(p.streams, p.workspaces);
   renderTickets(p.snapshot.issues, p.streams);
   renderBlocked(p.blocked || []);
   renderMergeQueue(p.mergeQueue || []);
   renderDrift(p.drift);
   renderPorts(p.snapshot.portBlocks);
+  renderAgents(p.watch);
 
   const health = p.snapshot.githubHealth;
   if (health !== "ok" && !p.snapshot._healthNoted) {
@@ -1202,7 +1307,7 @@ document.addEventListener("click", async (e) => {
       const out = await postHandOff("/api/new-task", {});
       if (out.ok) {
         toast(`${out.checkout}: on main, Claude ready in auto mode`);
-        // The new session shows up in Streams once the collector sees it.
+        // The new session shows up on the board once the collector sees it.
         setTimeout(() => load(true), 8000);
       } else {
         if (out.command) await navigator.clipboard?.writeText(out.command).catch(() => {});
@@ -1210,6 +1315,24 @@ document.addEventListener("click", async (e) => {
       }
     } catch (err) { toast(err.message); }
     nt.disabled = false;
+    return;
+  }
+  const wp = e.target.closest("[data-watch-pause]");
+  if (wp) {
+    // Pausing must be one click and must survive a reload, so it posts to the
+    // server rather than flipping anything in this page's memory.
+    const paused = wp.dataset.watchPause === "on";
+    wp.disabled = true;
+    try {
+      const r = await fetch("/api/watch/pause", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paused }),
+      });
+      const out = await r.json();
+      toast(out.paused ? "Watcher paused" : "Watcher resumed");
+      await load(true);
+    } catch (err) { toast(err.message); wp.disabled = false; }
     return;
   }
   const ex = e.target.closest("[data-expand]");

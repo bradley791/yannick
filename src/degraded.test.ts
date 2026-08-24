@@ -60,6 +60,7 @@ describe("a review request outlives the need for it", () => {
     title: "chore(app): generate publishConfig.exports",
     url: "https://github.com/o/r/pull/1020",
     graphiteUrl: "https://app.graphite.com/github/pr/o/r/1020",
+    headRepo: "o/r",
     repo: "owner/<repo>",
     branch: "dev/generated-ui-exports",
     base: "main",
@@ -122,8 +123,9 @@ describe("bookkeeping drift is reported, not queued", () => {
     expect(items.some((i) => i.ticket === "ABC-1167")).toBe(false);
   });
 
-  test("drift that is not about Linear's own bookkeeping still queues", () => {
-    // A PR nobody can trace back to a ticket is a real loose end.
+  test("a PR with no ticket is reported too, not queued", () => {
+    // "Link a ticket to #1017" was the same chore in a different costume: plenty
+    // of branches are deliberately ticketless, and nothing waits on the link.
     const orphan = snap({
       pullRequests: [
         {
@@ -131,6 +133,7 @@ describe("bookkeeping drift is reported, not queued", () => {
           title: "feat(app): resolve a temporary boost",
           url: "https://github.com/o/r/pull/1017",
           graphiteUrl: "https://app.graphite.com/github/pr/o/r/1017",
+          headRepo: "o/r",
           repo: "owner/<repo>",
           branch: "08-11-feat_credits_resolve_a_temporary_boost",
           base: "main",
@@ -153,7 +156,8 @@ describe("bookkeeping drift is reported, not queued", () => {
         },
       ],
     });
-    expect(deriveAttention(orphan, []).some((i) => i.verb === "RECONCILE")).toBe(true);
+    expect(findDrift(orphan, []).some((d) => d.kind === "pr-no-ticket")).toBe(true);
+    expect(deriveAttention(orphan, []).some((i) => i.verb === "RECONCILE")).toBe(false);
   });
 });
 
@@ -185,6 +189,110 @@ describe("a ticket is never called stale on missing evidence", () => {
   });
 });
 
+/**
+ * The ENT-572 incident: a ticket was marked Done overnight, and the next collect
+ * produced nine "PR has no ticket" rows — one per still-open PR attached to it.
+ * Nothing about those PRs had changed. `findDrift` was checking the attachment
+ * against `snapshot.issues`, which holds only the tickets assigned to you and
+ * still open, so completing one made its attachments invisible.
+ */
+describe("a completed ticket does not orphan the PRs attached to it", () => {
+  const mine = (over: Partial<PullRequest> = {}): PullRequest => ({
+    number: 45727,
+    // Deliberately carries no key in either — the attachment is the only link.
+    title: "feat(felix): refuse a chat send when the org blocklist applies",
+    url: "https://github.com/o/r/pull/45727",
+    graphiteUrl: "https://app.graphite.com/github/pr/o/r/45727",
+    headRepo: "o/r",
+    repo: "owner/<repo>",
+    branch: "08-14-feat_felix_refuse_a_chat_send",
+    base: "main",
+    author: "me",
+    isDraft: false,
+    reviewDecision: null,
+    requestedReviewers: [],
+    headSha: "abc",
+    requiredFailures: [],
+    requiredPending: [],
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    ci: "SUCCESS",
+    inMergeQueue: false,
+    mergeQueuedAt: null,
+    updatedAt: "2026-08-12T00:00:00Z",
+    unresolvedThreads: [],
+    lastCommentBy: null,
+    role: "mine",
+    ...over,
+  });
+
+  const done = issue({
+    identifier: "ENT-572",
+    title: "Give admins ability to turn on / off models",
+    state: "Done",
+    stateType: "completed",
+    prNumbers: [45727],
+  });
+
+  test("an attachment on a referenced issue still counts", () => {
+    // The issue has left `issues` for `referencedIssues`; the link has not moved.
+    const s = snap({ issues: [], referencedIssues: [done], pullRequests: [mine()] });
+    expect(findDrift(s, []).filter((d) => d.kind === "pr-no-ticket")).toHaveLength(0);
+  });
+
+  test("and a PR nothing claims is still reported", () => {
+    // The guard must not swallow the real case it exists for.
+    const s = snap({ issues: [], referencedIssues: [], pullRequests: [mine()] });
+    const hit = findDrift(s, []).find((d) => d.kind === "pr-no-ticket");
+    expect(hit?.pr).toBe(45727);
+  });
+});
+
+/**
+ * Under the clone model a checkout was one of five long-lived trees, so "a session
+ * or uncommitted files" meant real work worth accounting for. Under worktrees every
+ * scratch tree is a checkout — an investigation, a spike, the canonical checkout —
+ * each with a session sitting in it, and the row could never be cleared.
+ */
+describe("a ticketless branch is only drift once it has a PR", () => {
+  const checkout = (over: Partial<Checkout> = {}): Checkout => ({
+    path: "/w/investigation",
+    name: "investigation",
+    orca: null,
+    gitKnown: true,
+    branch: "bradley791/auth0_callback_urls-investiagtion",
+    dirtyCount: 4,
+    untrackedCount: 0,
+    dirtyFiles: [],
+    unpushed: 0,
+    repo: "owner/<repo>",
+    headSha: "abc",
+    ...over,
+  });
+  const busy = {
+    pid: 1, alive: true, sessionId: "s", cwd: "/w/investigation", status: "busy",
+    name: null, statusUpdatedAt: null, lastActivityAt: 1, title: null, awaySummary: null,
+    permissionMode: "auto", planFile: null, gitBranch: null, prNumbers: [],
+    lastAssistantText: null, midTurn: true, todos: [],
+  } as ClaudeSession;
+  const stream = (over: Record<string, unknown> = {}) =>
+    ({ checkout: checkout(), session: busy, otherSessions: [], ticket: null, pr: null,
+       stack: null, ...over }) as Parameters<typeof findDrift>[1][number];
+
+  test("a scratch worktree being worked in is not drift", () => {
+    // Session open and four dirty files — the old test fired here, permanently.
+    const found = findDrift(snap(), [stream()]);
+    expect(found.filter((d) => d.kind === "branch-no-ticket")).toHaveLength(0);
+  });
+
+  test("but the same branch with a PR is", () => {
+    // A PR has been proposed to someone, so the missing ticket now costs you.
+    const pr = { number: 46748, branch: "bradley791/auth0_callback_urls-investiagtion" };
+    const found = findDrift(snap(), [stream({ pr })]);
+    expect(found.filter((d) => d.kind === "branch-no-ticket")).toHaveLength(1);
+  });
+});
+
 describe("degraded GitHub suppresses rules rather than inventing answers", () => {
   test("failed fetch produces no drift at all", () => {
     expect(findDrift(snap({ githubHealth: "failed" }), [])).toHaveLength(0);
@@ -202,6 +310,7 @@ describe("degraded GitHub suppresses rules rather than inventing answers", () =>
       title: "t",
       url: "u",
       graphiteUrl: "g",
+      headRepo: "o/r",
       repo: "o/r",
       branch: "b",
       base: "main",
@@ -312,6 +421,7 @@ describe("no card is manufactured from an absence of information", () => {
       title: "t",
       url: "u",
       graphiteUrl: "g",
+      headRepo: "o/r",
       repo: "o/r",
       branch: "dev/abc-1134-x",
       base: "main",

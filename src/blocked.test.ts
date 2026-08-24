@@ -56,6 +56,7 @@ describe("one row per ticket", () => {
     title: `feat(app): part ${number}`,
     url: `https://github.com/o/r/pull/${number}`,
     graphiteUrl: `https://app.graphite.com/github/pr/o/r/${number}`,
+    headRepo: "o/r",
     repo: "owner/<repo>",
     branch: `dev/abc-649-part-${number}`,
     base: "main",

@@ -32,7 +32,17 @@ import {
 } from "./handoffs.ts";
 import { shellQuote } from "./sh.ts";
 import { CONFIG_PATH, DEFAULT_REPO, loadConfig } from "./config.ts";
+import { unlink } from "node:fs/promises";
 import { dismiss, loadDismissed, partition, undismiss } from "./dismiss.ts";
+import {
+  KILL_SWITCH_PATH,
+  type LogLine,
+  type WatchStatus,
+  readLog,
+  startWatcher,
+  tick,
+  watchStatus,
+} from "./watch.ts";
 import type { Attention } from "./cta/types.ts";
 import type { PullRequest, Snapshot } from "./types.ts";
 import type { Stream } from "./join.ts";
@@ -60,6 +70,8 @@ export interface Payload {
    */
   terminal: string;
   capabilities: Record<string, boolean>;
+  /** The background watcher: what it is doing, and what it has done. */
+  watch: { status: WatchStatus; log: LogLine[] };
 }
 
 /**
@@ -111,7 +123,10 @@ async function repartitionCache(): Promise<void> {
  * an empty queue; rendering half a queue would be worse, because the half that is
  * missing is the half that says you are already busy.
  */
-function unavailable(snapshot: Snapshot, config: Awaited<ReturnType<typeof loadConfig>>): Payload {
+async function unavailable(
+  snapshot: Snapshot,
+  config: Awaited<ReturnType<typeof loadConfig>>,
+): Promise<Payload> {
   return {
     snapshot,
     streams: [],
@@ -125,6 +140,7 @@ function unavailable(snapshot: Snapshot, config: Awaited<ReturnType<typeof loadC
     // Nothing was asked of a terminal, so nothing can be claimed about one.
     terminal: "unknown",
     capabilities: config.capabilities as unknown as Record<string, boolean>,
+    watch: { status: watchStatus(), log: await readLog() },
   };
 }
 
@@ -133,7 +149,7 @@ async function build(): Promise<{ payload: Payload; items: Attention[] }> {
   const snapshot = await collectSnapshot();
   // Before any rule runs: every one of them reasons over checkouts, and a rule that
   // has to remember to check a health flag is a rule that will one day forget.
-  if (!snapshot.orcaReachable) return { payload: unavailable(snapshot, config), items: [] };
+  if (!snapshot.orcaReachable) return { payload: await unavailable(snapshot, config), items: [] };
 
   const streams = buildStreams(snapshot);
   // Read before deriving: cmux's workspace titles are one of the two ways a row
@@ -176,6 +192,7 @@ async function build(): Promise<{ payload: Payload; items: Attention[] }> {
       workspaces,
       terminal: term.name,
       capabilities: config.capabilities as unknown as Record<string, boolean>,
+    watch: { status: watchStatus(), log: await readLog() },
     },
     items: withNarration,
   };
@@ -242,6 +259,22 @@ const server = Bun.serve({
     // Hiding an item is local UI state — it touches no repo and sends nothing
     // outbound — so it is not behind the capability gate, which exists for
     // actions with external effects.
+    // The watcher's own controls. Pausing is a file, not a flag in memory, so it
+    // survives a restart and can equally be tripped from a shell — the thing you
+    // want when something is force-pushing and the dashboard is not in front of you.
+    if (url.pathname === "/api/watch/pause" && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as { paused?: boolean };
+      const paused = body.paused !== false;
+      if (paused) await Bun.write(KILL_SWITCH_PATH, "paused by the dashboard\n");
+      else await unlink(KILL_SWITCH_PATH).catch(() => {});
+      return json({ ok: true, paused });
+    }
+
+    if (url.pathname === "/api/watch/run-now" && req.method === "POST") {
+      const status = await tick({ getSnapshot: async (age) => (await getPayload(age)).snapshot });
+      return json({ ok: true, status });
+    }
+
     if (url.pathname === "/api/dismiss" && req.method === "POST") {
       const body = (await req.json().catch(() => ({}))) as { id?: string };
       if (!body.id) return json({ ok: false, error: "id required" }, 400);
@@ -793,5 +826,10 @@ function json(body: unknown, status = 200): Response {
     },
   });
 }
+
+// Start the background watcher. It is inert until `resolveConflicts` is granted
+// AND `watch.dryRun` is explicitly false — two separate opt-ins — so starting it
+// here costs a probe every ten minutes and nothing else.
+startWatcher({ getSnapshot: async (age) => (await getPayload(age)).snapshot });
 
 process.stdout.write(`Yannick serving http://127.0.0.1:${server.port}\n`);

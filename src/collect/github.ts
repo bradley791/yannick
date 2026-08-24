@@ -86,7 +86,7 @@ interface RestPr {
   updated_at: string;
   user: { login: string } | null;
   base: { ref: string } | null;
-  head?: { ref: string; sha?: string } | null;
+  head?: { ref: string; sha?: string; repo?: { full_name?: string } | null } | null;
   requested_reviewers?: { login: string }[] | null;
   requested_teams?: { slug: string }[] | null;
   /** true / false / null-while-GitHub-computes. */
@@ -579,6 +579,9 @@ function toPullRequest(
     repo,
     branch: p.head?.ref ?? "",
     headSha: p.head?.sha ?? null,
+    // Empty when GitHub omits it. A caller deciding whether it may *write* to this
+    // branch must treat that as "not mine", never as "same repo".
+    headRepo: p.head?.repo?.full_name ?? "",
     base: p.base?.ref ?? "",
     author: p.user?.login ?? "",
     isDraft: p.draft === true,

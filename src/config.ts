@@ -156,11 +156,58 @@ export const DEFAULT_CAPABILITIES: Capabilities = {
   createWorktree: false,
 };
 
+/**
+ * The conflict watcher's own settings.
+ *
+ * Separate from `Capabilities` because it is a second, independent opt-in.
+ * `resolveConflicts` grants the *ability* to delegate a resolution; `dryRun: false`
+ * grants permission to actually do it unattended. One never implies the other, for
+ * the same reason no capability implies another.
+ */
+export interface WatchConfig {
+  /**
+   * Do everything except spawn the agent — probe, ownership, every gate, and the
+   * record — then report what it *would* have done.
+   *
+   * **Defaults true, and only an explicit `false` turns it off.** The rest of this
+   * file honours only `=== true`, because there the dangerous direction is on. Here
+   * the dangerous direction is off, so the asymmetry flips: a malformed value, a
+   * typo, or a missing key all leave it dry.
+   */
+  dryRun: boolean;
+  /** How often to probe. Floor of 60s so a bad value cannot busy-loop the machine. */
+  intervalMs: number;
+  /** Ceiling on unattended force-pushes in a rolling hour. */
+  maxActionsPerHour: number;
+  /**
+   * The one repo this watches, as `owner/name`.
+   *
+   * A single scope, not a list, because the watcher probes every owned stack inside
+   * one checkout: branches from another repo simply do not resolve there. That made
+   * "which repo" an accident of which checkout sorted first — fine while yannick saw
+   * only its own clones, and fragile the moment it saw four repos, since registering
+   * one whose directory sorts earlier would silently move the watcher onto it.
+   *
+   * `null` keeps the old behaviour (first checkout that has a repo and a branch).
+   * Setting it means a repo that is not checked out is a stated refusal rather than
+   * a quiet substitution.
+   */
+  repo: string | null;
+}
+
+export const DEFAULT_WATCH: WatchConfig = {
+  dryRun: true,
+  intervalMs: 10 * 60_000,
+  maxActionsPerHour: 2,
+  repo: null,
+};
+
 export interface Config {
   capabilities: Capabilities;
   weights: Weights;
   /** Attention ids to hide, with an expiry timestamp. */
   snoozed: Record<string, number>;
+  watch: WatchConfig;
 }
 
 /**
@@ -174,20 +221,31 @@ export async function loadConfig(): Promise<Config> {
   try {
     raw = await readFile(CONFIG_PATH, "utf8");
   } catch {
-    return { capabilities: { ...DEFAULT_CAPABILITIES }, weights: DEFAULT_WEIGHTS, snoozed: {} };
+    return {
+      capabilities: { ...DEFAULT_CAPABILITIES },
+      weights: DEFAULT_WEIGHTS,
+      snoozed: {},
+      watch: { ...DEFAULT_WATCH },
+    };
   }
 
   let parsed: Partial<Config>;
   try {
     parsed = JSON.parse(raw) as Partial<Config>;
   } catch {
-    return { capabilities: { ...DEFAULT_CAPABILITIES }, weights: DEFAULT_WEIGHTS, snoozed: {} };
+    return {
+      capabilities: { ...DEFAULT_CAPABILITIES },
+      weights: DEFAULT_WEIGHTS,
+      snoozed: {},
+      watch: { ...DEFAULT_WATCH },
+    };
   }
 
   return {
     capabilities: mergeCapabilities(parsed.capabilities),
     weights: mergeWeights(parsed.weights),
     snoozed: pruneSnoozed(parsed.snoozed),
+    watch: mergeWatch(parsed.watch),
   };
 }
 
@@ -200,6 +258,24 @@ function mergeCapabilities(input: unknown): Capabilities {
     if (value === true) out[key] = true;
   }
   return out;
+}
+
+/** Only an explicit `false` leaves dry-run; everything else stays dry. */
+export function mergeWatch(input: unknown): WatchConfig {
+  if (!input || typeof input !== "object") return { ...DEFAULT_WATCH };
+  const partial = input as Partial<WatchConfig>;
+  return {
+    // The env var can only ever force dry-run ON. There is deliberately no way to
+    // go live from the environment: turning this loose is a decision that belongs
+    // in a file you had to open, not in a shell one-liner.
+    dryRun: process.env.YANNICK_WATCH_DRY_RUN === "1" ? true : partial.dryRun !== false,
+    intervalMs: Math.max(60_000, numberOr(partial.intervalMs, DEFAULT_WATCH.intervalMs)),
+    maxActionsPerHour: Math.max(
+      0,
+      numberOr(partial.maxActionsPerHour, DEFAULT_WATCH.maxActionsPerHour),
+    ),
+    repo: typeof partial.repo === "string" && partial.repo.trim() ? partial.repo.trim() : null,
+  };
 }
 
 function mergeWeights(input: unknown): Weights {

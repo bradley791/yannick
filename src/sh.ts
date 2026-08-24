@@ -12,12 +12,16 @@ export interface RunResult {
 
 export async function run(
   cmd: string[],
-  opts: { cwd?: string; timeoutMs?: number } = {},
+  opts: { cwd?: string; timeoutMs?: number; env?: Record<string, string | undefined> } = {},
 ): Promise<RunResult> {
-  const { cwd, timeoutMs = 15_000 } = opts;
+  const { cwd, timeoutMs = 15_000, env } = opts;
   try {
     const proc = Bun.spawn(cmd, {
       cwd,
+      // Inherits this process's environment unless a caller replaces it. A caller
+      // that hands work to an agent should: there is no reason for a subprocess
+      // resolving merge conflicts to be holding the Linear API key.
+      ...(env ? { env } : {}),
       stdout: "pipe",
       stderr: "pipe",
       // Never inherit stdin — a subprocess that prompts would hang the collector.

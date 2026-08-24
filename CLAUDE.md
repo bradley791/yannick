@@ -90,7 +90,7 @@ The repo currently holds no customer names, but it does cite ~100 ticket ids, ~1
 PR numbers and 8 colleague logins — in comments, tests and README prose, which is
 what makes them useful. Fine to share inside the company; scrub before publishing.
 
-## Four rules that are load-bearing
+## Five rules that are load-bearing
 
 1. **Absence is not evidence.** A missing PR is not a merged PR. Anything concluding
    from what is *not* there checks `githubHealth` first.
@@ -99,6 +99,19 @@ what makes them useful. Fine to share inside the company; scrub before publishin
    throws on what it cannot rewrite. Agent tasks that post are told the same rule in
    prose, since no type can reach them.
 3. **The orchestrator runs no git.** It opens a terminal and *types*, so everything
-   happens in front of the user and can be interrupted. Headless mutation is gated.
+   happens in front of the user and can be interrupted. Headless mutation is gated,
+   and exactly one grant permits it unattended: `resolveConflicts`, used only by the
+   conflict watcher. Everything that grant may do is written down in README
+   **§ The watcher**. The watcher's own `git fetch` of the trunk is the one read-path
+   exception — it writes a remote-tracking ref and nothing else.
 4. **Nothing hides work.** Silencing a row needs positive evidence it is done, and a
-   merged row lists every blocker it stands for.
+   merged row lists every blocker it stands for. This binds the watcher to itself: a
+   watcher that is off must *look* off on the board rather than be absent, and every
+   attempt is appended to `watch.log` whether or not a notification survived.
+
+5. **An agent only ever touches branches you authored.** Ownership is the PR's author
+   login from GitHub — never the branch-name prefix, and never `role: "mine"`, which
+   also covers PRs merely attached to your Linear tickets. It is checked for *every*
+   branch in the stack, in both directions, because `gt submit --stack` force-pushes
+   the ones above too. Every unknown — no login, degraded GitHub, a member with no
+   open PR, a fork head — is a refusal.

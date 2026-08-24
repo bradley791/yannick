@@ -571,31 +571,182 @@ export const RESUMED_PREFIX =
   "Continuing in this same session and checkout: re-read the current state of the branch and the PR " +
   "rather than trusting what you remember, then do the following.";
 
-// --- Tier 3: the seam, deliberately not implemented ----------------------
+// --- Tier 3: unattended delegation ---------------------------------------
 
 /**
- * Delegate judgment work (resolving a real conflict, addressing a review thread)
- * to a headless agent in the target checkout.
+ * The tools a conflict resolver may use, at subcommand granularity.
  *
- * NOT IMPLEMENTED. The intended shape, from the plan:
+ * Deliberately not `Bash(gt:*)` / `Bash(git:*)`, which is what the original sketch
+ * for this said. Those admit `gt sync -f` (which deletes branches), `gt submit
+ * --no-verify` (which skips the repo's own pre-push checks), and `git push` /
+ * `git rebase` / `git reset` — every one of which this repo's git rules forbid. The
+ * rules are encoded here rather than only stated in the prompt, because a prompt is
+ * a request and an allowlist is not. Anything unlisted prompts, and a prompt under
+ * `-p` is a refusal, which is the direction to fail in.
  *
- *   claude -p --bg -n "orch:<verb>" \
- *     --allowedTools "Bash(gt:*),Bash(git:*),Edit,Read" \
- *     "<task derived from the Attention item's facts>"
+ * This is least privilege, NOT a sandbox: an allowlisted command still takes
+ * arbitrary arguments. The narrowing is what matters, far more than the mode.
+ */
+export const CONFLICT_TOOLS = [
+  "Bash(gt sync --no-interactive)",
+  "Bash(gt restack:*)",
+  "Bash(gt continue:*)",
+  "Bash(gt status:*)",
+  "Bash(gt ls:*)",
+  "Bash(gt log:*)",
+  "Bash(gt modify:*)",
+  "Bash(gt submit --stack)",
+  "Bash(git add:*)",
+  "Bash(git status:*)",
+  "Bash(git diff:*)",
+  "Bash(git log:*)",
+  "Bash(git checkout --theirs bun.lock)",
+  "Bash(bun install)",
+  "Bash(bun run type-check:*)",
+  "Bash(bun run verify:affected:*)",
+  "Read",
+  "Edit",
+  "Glob",
+  "Grep",
+];
+
+/**
+ * The task text for a resolution nobody is watching.
  *
- * run inside `withCheckoutLock(checkoutPath, …)`. That engine is preferred over
- * a cmux agent-session because its output lands in the same ~/.claude/sessions
- * and transcript files the collector already reads, so delegated work becomes
- * visible through the existing lens with no second code path.
+ * Separate from `conflictTask()` rather than a flag on it, for two reasons. That one
+ * offers `git push --force-with-lease` on the non-stacked path, which this repo bans
+ * outright, and a test pins that wording on purpose. And this one needs clauses a
+ * supervised hand-off does not: what to do about the lockfile, what to verify, and —
+ * most importantly — that stopping is a success.
+ *
+ * Pure and exported so the wording is testable.
+ */
+export function autoConflictTask(facts: {
+  pr?: number;
+  branch: string;
+  base: string;
+  paths: string[];
+}): string {
+  const target = facts.pr ? `PR #${facts.pr}` : `branch ${facts.branch}`;
+  const stacked = facts.base !== "main";
+
+  return [
+    `Resolve the merge conflicts blocking ${target} (branch ${facts.branch}, base ${facts.base}).`,
+    facts.paths.length
+      ? `A dry-run merge says these conflict: ${facts.paths.join(", ")}. Expect more to appear as the stack replays.`
+      : "",
+    stacked
+      ? `This branch is STACKED on ${facts.base}, not on main — use \`gt sync\` then \`gt restack\` so the rest of the stack stays attached. Do not rebase it directly onto main.`
+      : "Its base is main — `gt sync` then `gt restack`.",
+    "Never use `git push`, `git pull`, or `git rebase`. This repo is Graphite-native and those corrupt the stack.",
+    "Resolve every conflict on the merits, keeping both sides' intent rather than taking one side wholesale.",
+    "`bun.lock` is the exception: always resolve it with `git checkout --theirs bun.lock && bun install`, never by hand.",
+    "Before pushing, run `bun run type-check` and then `bun run verify:affected`. Never pass `--no-verify`.",
+    stacked
+      ? "Then push with `gt submit --stack`, so every PR above this one is updated too."
+      : "Then push with `gt submit`.",
+    "IF ANYTHING IS UNEXPECTED — a conflict you cannot resolve on the merits, a failing test you did not cause, " +
+      "a command that errors — STOP. Leave the tree exactly as it is so `gt continue` still works. Do not run " +
+      "`git reset`, do not run `gt undo`, do not delete a branch, do not force anything through. " +
+      "Stopping is the successful outcome here, not a failure.",
+    "Nobody is watching this run and there is no one to ask, so a question means stop.",
+    "Finish by saying what you changed and anything you were unsure about. Do not merge the PR.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+export interface AgentRun extends ActionResult {
+  sessionId?: string;
+  /** Raw stdout+stderr, for the log file. Never rendered anywhere. */
+  log: string;
+  timedOut: boolean;
+}
+
+/**
+ * Delegate a resolution to a headless agent in the target checkout.
+ *
+ * Three deliberate departures from how this was originally sketched:
+ *
+ *  - **Not `--bg`.** A backgrounded run returns immediately with no exit code and
+ *    no output, which would leave `withCheckoutLock` released while the agent is
+ *    still rewriting the tree. The lock is the safety model; holding it until the
+ *    process exits is the whole point. `-p` persists a session too, so the audit
+ *    trail is not lost by awaiting it.
+ *  - **`--output-format json`**, so the outcome is a value rather than prose to
+ *    scrape. `session_id` goes into the watch record: that is the audit trail.
+ *  - **`acceptEdits`, never `bypassPermissions`**, which would void the allowlist.
+ *
+ * The timeout kills `claude`, but NOT a `gt` it has already spawned — so a timed-out
+ * run can leave a rebase in progress. That is why the caller opens the breaker on a
+ * timeout rather than simply retrying.
  */
 export async function runAgentAction(
   checkoutPath: string,
-  _task: string,
-): Promise<ActionResult> {
+  task: string,
+  opts: { name?: string; timeoutMs?: number; maxBudgetUsd?: number } = {},
+): Promise<AgentRun> {
   await requireCapability("resolveConflicts");
-  return withCheckoutLock(checkoutPath, async () => ({
-    ok: false,
-    detail:
-      "agent delegation is specified but not implemented — see runAgentAction in src/actions.ts",
-  }));
+  const { name = "orch:conflict", timeoutMs = 30 * 60_000, maxBudgetUsd = 10 } = opts;
+
+  return withCheckoutLock(checkoutPath, async () => {
+    const argv = [
+      "claude",
+      "-p",
+      "--output-format",
+      "json",
+      "--permission-mode",
+      "acceptEdits",
+      "-n",
+      name,
+      "--max-budget-usd",
+      String(maxBudgetUsd),
+      "--allowedTools",
+      ...CONFLICT_TOOLS,
+      "--disallowedTools",
+      "WebFetch",
+      "WebSearch",
+      task,
+    ];
+
+    const started = Date.now();
+    const r = await run(argv, { cwd: checkoutPath, timeoutMs, env: agentEnv() });
+    const log = `${r.stdout}\n${r.stderr}`.trim();
+    // Bun reports a killed process as a non-zero exit; the elapsed time is what
+    // distinguishes "it failed" from "we killed it".
+    const timedOut = !r.ok && Date.now() - started >= timeoutMs - 1_000;
+
+    let sessionId: string | undefined;
+    let detail = r.ok ? "resolution agent finished" : `resolution agent exited ${r.code}`;
+    try {
+      const parsed = JSON.parse(r.stdout) as {
+        is_error?: boolean;
+        result?: string;
+        session_id?: string;
+      };
+      sessionId = parsed.session_id;
+      if (typeof parsed.result === "string") detail = parsed.result.slice(0, 400);
+      if (parsed.is_error) return { ok: false, detail, sessionId, log, timedOut };
+    } catch {
+      // Non-JSON stdout means the run died before it could report. The exit code
+      // still tells us whether to believe it.
+    }
+
+    return { ok: r.ok, detail, sessionId, log, timedOut };
+  });
+}
+
+/**
+ * The environment an agent gets: this process's, minus the things it has no
+ * business holding, plus the one thing Graphite needs.
+ *
+ * `PKG_EXECPATH` is set when this server runs under bun, and a nested Graphite
+ * invocation inherits it and re-enters the wrong binary — the repo's own pre-push
+ * script strips it for exactly this reason.
+ */
+function agentEnv(): Record<string, string | undefined> {
+  const env = { ...process.env };
+  delete env.PKG_EXECPATH;
+  delete env.LINEAR_API_KEY;
+  return env;
 }

@@ -192,6 +192,13 @@ export interface PullRequest {
   repo: string;
   /** headRefName — the join key back to a checkout. */
   branch: string;
+  /**
+   * `owner/name` of the repo the head branch lives in, or "" when unknown.
+   *
+   * Differs from `repo` when the PR comes from a fork — a branch you cannot push
+   * to, and therefore one no automation may try to rewrite.
+   */
+  headRepo: string;
   /** Head commit, for looking up check runs. */
   headSha: string | null;
   /** REQUIRED checks that are failing. Empty when nothing gates the merge. */

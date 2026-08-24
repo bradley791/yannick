@@ -53,6 +53,7 @@ yannick blocked         work waiting on someone else
 yannick tickets         every Linear ticket assigned to me
 yannick prs             my PRs, and the ones awaiting my review
 yannick ports           which checkout owns each dev-instance's ports
+yannick watch           the background conflict watcher: state and history
 yannick why <id>        the full facts behind one queue item
 yannick --json          the raw snapshot
 ```
@@ -76,7 +77,7 @@ there, so the queue is testable and works with no LLM in the loop.
 | `RESOLVE_CONFLICT` | GitHub reports the PR `CONFLICTING`/`DIRTY` |
 | `MERGE` | approved, clean, no unresolved threads |
 | `COMMENT_LINEAR` | nothing emits it — drift that only wants a Linear comment stays in the Drift panel |
-| `RECONCILE` | other drift between the three systems |
+| `RECONCILE` | two checkouts on one branch — the only drift left that blocks anything; a missing ticket link stays in the Drift panel |
 | `PORT_CONFLICT` | one dev-instance's ports span two checkouts |
 | `START_TICKET` | an unstarted ticket with no local branch |
 
@@ -377,8 +378,9 @@ Every mutation goes through `actions.ts` and every capability defaults to
 
 Tier 1 (queries) is always on and needs no gate. Tier 2 (`gt sync`, `gt restack`)
 is plain subprocess work behind the gate, holding a per-checkout lock and refusing
-to touch a dirty tree. Tier 3 (delegating conflict resolution to a headless agent)
-is specified but **not implemented** — see `runAgentAction`.
+to touch a dirty tree. Tier 3 — delegating conflict resolution to a headless agent —
+is implemented now, in `runAgentAction`, and is the only thing here that acts with
+nobody watching. **§ The watcher** below is the whole of what it may do and why.
 
 ### wip: something is moving on this row
 
@@ -730,6 +732,127 @@ where no `Scrubbed` type can stop a leak. So the hard rule is written into the
 prose — "never name a local checkout or an absolute path in anything you post to
 GitHub" — and there is a test asserting the task text itself passes `isClean`.
 
+## The watcher
+
+Main lands a commit about once an hour and there are eight live stacks at any time,
+so a stack you are not looking at goes conflicted and you find out when you try to
+submit it. The watcher probes for that every ten minutes and, when it is allowed to,
+hands the resolution to a headless agent.
+
+This is the only thing in yannick that acts with nobody watching, which is a real
+departure from **rule 3** — everything else opens a terminal and types, so you can
+see it and interrupt it. The escape hatch is `resolveConflicts`, and what makes it
+defensible is not that it is careful but that it is *bounded*: it acts on one stack
+per tick, only on branches you authored, only when nothing else in the repo is
+moving, and only after it has seen the same conflict twice.
+
+### It only ever touches branches you authored
+
+Ownership is the PR's **author login** from GitHub, and nothing else.
+
+Not the branch-name prefix: a prefix shared with a colleague's work appears on both
+their branches and yours, in your own local Graphite metadata, and it proves nothing
+about who wrote either. Not `role: "mine"` either, which `collect/github.ts` sets for
+a PR authored by you **or** merely attached to one of your Linear tickets — right for
+a queue you have to shepherd, catastrophic for something that force-pushes. And not
+"it is in my Graphite database", which is how a colleague's stack gets there in the
+first place.
+
+It is checked for **every branch in the stack, in both directions**, because
+`gt submit --stack` force-pushes the branches above the one being fixed as well as
+the ones below it. A colleague's branch stacked on top of yours is exactly the one
+that would get rewritten, and `stackRoot()` alone walks only downward — hence
+`stackMembers()`.
+
+Every unknown is a refusal. `currentLogin()` returns `null` whenever `gh` fails, and
+the ownership answer with the *least* evidence must not be the most permissive one.
+Same for a missing author, a fork head, degraded GitHub data, a stack member with no
+open PR, and a snapshot older than ten minutes.
+
+### It probes locally rather than asking GitHub
+
+`mergeable` is computed asynchronously and is often `UNKNOWN`; for a stacked PR it
+also answers against the sibling branch *as the remote last saw it*, which is a
+different question from "will the restack conflict". Measured on the repo this was
+built for, it does not flag a stack that genuinely conflicts.
+
+So `git merge-tree --write-tree` does the same three-way merge a rebase would,
+touching **no index and no working tree** — safe to run while every worktree is dirty
+and an agent is mid-turn, no network, and a whole repo's stacks scan in under a
+second. The three-way base comes from Graphite's own
+`branch_metadata.parent_branch_revision`, which is the sha the branch was last
+restacked onto; `git merge-base` is not a substitute, because for a stacked branch it
+sits far below the real base.
+
+The probe is exact for the bottom of a stack and an approximation above it, since a
+real restack replays each branch onto its already-restacked parent, which does not
+exist yet. That is fine for deciding *whether a stack needs attention* — and it is
+never used to conclude a stack is clean.
+
+Anything unreadable is `unknown`, which means skip. Reading it as clean would
+green-light a restack; reading it as a conflict would dispatch an agent at nothing.
+
+### Twice before acting
+
+`ent-1324` was probed as conflicted on one tick and clean on the next, because the
+branch had been restacked by hand in between. Acting on a single sighting is racing
+you for your own tree. Two consecutive sightings costs one interval and removes the
+race; a conflict that goes away resets the streak but keeps its record, because
+nothing hides work.
+
+### One worktree, and only when nothing else is moving
+
+Every worktree of the repo shares one object store, `gt sync` can move refs another
+worktree stands on, and a dirty tree *somewhere else entirely* is work a restack here
+can destroy. So the census comes straight from `git worktree list` rather than from
+`collectCheckouts()` — a display miss is cosmetic, a safety miss is data loss — and
+the tree is refused unless it is completely clean, no other worktree has tracked
+changes, and no session anywhere in the repo is mid-turn.
+
+If no worktree holds the stack, it **skips**. It does not borrow one: that means
+abandoning whatever branch that tree was on, and a member branch checked out
+somewhere else is something git refuses anyway. A dedicated resolver worktree is the
+answer to that, and is not built yet.
+
+### The allowlist is the enforcement
+
+The agent gets `Bash(gt restack:*)`, `Bash(gt submit --stack)`,
+`Bash(git checkout --theirs bun.lock)` and a handful more — never `Bash(gt:*)` or
+`Bash(git:*)`, which would admit `gt sync -f` (deletes branches),
+`gt submit --no-verify` (skips the repo's own pre-push checks), `git push`,
+`git rebase` and `git reset`. A prompt is a request; an allowlist is not. Anything
+unlisted prompts, and a prompt under `-p` is a refusal.
+
+It is least privilege, **not a sandbox** — an allowlisted command still takes
+arbitrary arguments. The subcommand narrowing is what matters, far more than
+`acceptEdits`.
+
+The task text tells it that **stopping is the successful outcome**: nobody is
+watching, there is no one to ask, and a tree left mid-rebase with `gt continue` still
+working is recoverable in a way that a forced resolution is not.
+
+### Two opt-ins, three kill switches
+
+`resolveConflicts: true` grants the ability to delegate. `watch.dryRun: false` grants
+permission to actually do it. One never implies the other, and `dryRun` is the one
+setting in `config.json` where only an explicit `false` counts — everywhere else the
+dangerous direction is *on*, here it is *off*, so the asymmetry flips.
+`YANNICK_WATCH_DRY_RUN=1` can force dry-run on but there is deliberately no way to go
+live from the environment.
+
+To stop it: `yannick watch off` (a file, so a wedged server still obeys and a shell
+can trip it), the pause button on the **Background agents** panel, or `yannick stop`.
+A timeout or two failures across different stacks opens a circuit breaker that only
+you clear, with `yannick watch --resume` — repeated failure means the world is not
+what the model of it says, and the next force-push is the one that hurts.
+
+### What it cannot catch
+
+A silently wrong resolution. A conflict is loud; a plausible merge that drops half of
+someone's change compiles, passes the type check, passes the tests and lands. Nothing
+here detects that. **This system's safety rests on the review that comes after it,
+not on the tests it runs before pushing.**
+
 ## The one hard rule
 
 The checkout colours (`-blue`, `-red`, `-orange`, `-purple`, `-green`) are local
@@ -755,8 +878,9 @@ display fields may name a checkout freely — that's the useful part. Only
 - `gt state` is the only Graphite command with machine-readable output.
   `.graphite_pr_info` is only as fresh as the last `gt sync`, so live PR state
   comes from GitHub and Graphite is used for stack topology alone.
-- `needs_restack` means the parent moved, not that anything conflicts. Conflicts
-  come from GitHub's own `mergeable`, which is why nothing here probes for them.
+- `needs_restack` means the parent moved, not that anything conflicts — most
+  restacks are clean. The queue's conflict rows come from GitHub's own `mergeable`;
+  the watcher probes locally instead, and **§ The watcher** says why.
 - On PRs, `agent-bot` is the agent's identity and `cursor` is the review bot, so a
   thread's last commenter tells you who owes the next move. GraphQL strips the
   `[bot]` suffix while REST keeps it — match both.
