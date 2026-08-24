@@ -262,6 +262,30 @@ describe("collapseStreamWork refuses to merge what it cannot prove", () => {
     expect(out[1]!.facts.mergedStream).toBeUndefined();
   });
 
+  test("a recap never leads the merged row, whatever it outscores", () => {
+    // RESUME_CLAUDE (72) beats FIX_CI (65) on score, but a recap is a passenger
+    // by construction — `dropUnfoldedRecaps` deletes any that stands alone — so
+    // a row led by one would headline "pick up where repo-blue left off" over a
+    // PR whose required check is red.
+    const ci = prCard({
+      id: "fix-ci-x",
+      verb: "FIX_CI",
+      urgency: "soon",
+      headline: "Required check failing on #1007",
+      detail: "build is required to merge #1007 and currently failing.",
+      suggestedSteps: ["Open build on #1007"],
+      score: 110,
+      factors: [{ name: "verb", points: 65, note: "fix ci" }],
+    });
+    const out = collapseStreamWork([ci, sessionCard({ score: 117 })], [stream()]);
+
+    expect(out).toHaveLength(1);
+    expect(out[0]!.verb).toBe("FIX_CI");
+    expect(out[0]!.headline).toBe("Required check failing on #1007");
+    // The recap is still on the row, as context.
+    expect(out[0]!.detail).toContain("entitlement guard fix");
+  });
+
   test("rows in other checkouts are untouched", () => {
     const elsewhere = prCard({
       id: "write-code-other",

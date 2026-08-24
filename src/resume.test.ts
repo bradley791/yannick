@@ -4,11 +4,23 @@ import { buildStreams } from "./join.ts";
 import type { Checkout, ClaudeSession, LinearIssue, PullRequest, Snapshot } from "./types.ts";
 
 /**
- * The ABC-1125 row: "Resume ABC-1125: chase 1002/1003 review", still in the
- * queue after the ticket was marked Done, both PRs merged and the branch pushed.
+ * An idle session's recap is context, not an errand.
  *
- * A session's recap lives as long as the session does. Nothing in the session
- * rules asked whether there was anything left to resume.
+ * Two of four rows on the board were built from one: "Pick up where
+ * ask-rogo-orca left off" (a terminal left open on a finished conversation) and
+ * "Resume ENT-608: watch CI, then PR 3" (the session's own account of work whose
+ * next step was CI finishing). An `away_summary` says what happened, not what is
+ * owed — so a row built from one reads as a task while asking for nothing.
+ *
+ * Before this, the rule tried to silence only the demonstrably-finished ones:
+ * "Resume ABC-1125: chase 1002/1003 review" outlived the ticket being marked
+ * Done, both PRs merging and the branch being pushed, because a recap lives as
+ * long as its session does. Positive evidence of doneness was the wrong cut — the
+ * open-ticket recap above is noise too.
+ *
+ * So RESUME_CLAUDE is a passenger now: it folds into a PR row on its branch, and
+ * `dropUnfoldedRecaps` deletes it when there is nothing to fold into. The session
+ * is still in Streams, with its status and its checkout's dirty count.
  */
 const BRANCH = "dev/abc-1125-refetch-after-partial-bulk-resolve";
 const ORANGE = "~/source/repo-orange";
@@ -94,175 +106,135 @@ const snap = (over: Partial<Snapshot> = {}): Snapshot => ({
   ...over,
 });
 
-const resumeRows = (s: Snapshot) =>
-  deriveAttention(s, buildStreams(s)).filter((i) => i.verb === "RESUME_CLAUDE");
+const rows = (s: Snapshot) => deriveAttention(s, buildStreams(s));
+const resumeRows = (s: Snapshot) => rows(s).filter((i) => i.verb === "RESUME_CLAUDE");
 
-describe("a session is not worth resuming once the work is done", () => {
-  test("the reported row is gone: Done ticket, clean branch, no open PR", () => {
+/** The branch's PR, with nothing owed on it: reviewers have it, CI is green. */
+const quietPr: PullRequest = {
+  number: 1016,
+  title: "fix(app): echo the feature attributes we already store",
+  url: "https://github.com/o/r/pull/1016",
+  graphiteUrl: "https://app.graphite.com/github/pr/o/r/1016",
+  headRepo: "o/r",
+  repo: "owner/<repo>",
+  branch: BRANCH,
+  base: "main",
+  author: "me",
+  isDraft: false,
+  reviewDecision: null,
+  requestedReviewers: [],
+  headSha: "abc",
+  requiredFailures: [],
+  requiredPending: [],
+  mergeable: "MERGEABLE",
+  mergeStateStatus: "BEHIND",
+  ci: "SUCCESS",
+  inMergeQueue: false,
+  mergeQueuedAt: null,
+  updatedAt: "2026-08-11T09:00:00Z",
+  unresolvedThreads: [],
+  lastCommentBy: null,
+  role: "mine",
+};
+
+/** Open ticket, recap on the session: the case the old rule kept. */
+const inProgress = (over: Partial<Snapshot> = {}) =>
+  snap({ referencedIssues: [issue({ state: "In Review", stateType: "started" })], ...over });
+
+describe("a recap is never a row of its own", () => {
+  test("the ask-rogo-orca row: an idle session with a recap and no PR", () => {
+    expect(resumeRows(inProgress())).toHaveLength(0);
+    expect(rows(inProgress()).filter((i) => i.checkoutPath === ORANGE)).toHaveLength(0);
+  });
+
+  test("nor with a PR that is merely awaiting review — the ENT-608 row", () => {
+    // "PRs are pushed and reviewed; next is to watch CI." Nothing here is a move,
+    // and the PR belongs in Blocked, which is what awaiting review means.
+    const s = inProgress({ pullRequests: [quietPr] });
+    expect(resumeRows(s)).toHaveLength(0);
+    expect(actionablePrNumbers(rows(s)).has(1016)).toBe(false);
+  });
+
+  test("outstanding todos are not a row either", () => {
+    const s = inProgress({
+      sessions: [session({ todos: [{ id: "1", subject: "write PR 3", status: "pending" }] })],
+    });
+    expect(resumeRows(s)).toHaveLength(0);
+  });
+
+  test("a Done ticket, a clean branch, a degraded GitHub — all the same silence", () => {
+    // The old rule needed positive evidence of doneness to say nothing. It no
+    // longer has to prove anything, so none of these inputs matter.
     expect(resumeRows(snap())).toHaveLength(0);
+    expect(resumeRows(snap({ githubHealth: "failed" }))).toHaveLength(0);
   });
 
-  test("canceled and duplicate count as done too", () => {
-    for (const stateType of ["canceled", "duplicate"]) {
-      expect(resumeRows(snap({ referencedIssues: [issue({ stateType })] }))).toHaveLength(0);
-    }
-  });
-
-  test("an open ticket still produces the row", () => {
-    const open = snap({ referencedIssues: [issue({ state: "In Review", stateType: "started" })] });
-    expect(resumeRows(open)).toHaveLength(1);
-    expect(resumeRows(open)[0]!.ticket).toBe("ABC-1125");
-  });
-
-  test("a ticket we know nothing about still produces the row", () => {
-    // Silence needs positive evidence that the work finished, not missing data.
-    expect(resumeRows(snap({ referencedIssues: [] }))).toHaveLength(1);
+  test("and uncommitted work is not hidden by that — it is in Streams", () => {
+    // The row was never what kept it visible: Streams shows the dirty count for
+    // every checkout, whether or not anything is queued against it.
+    const dirty = inProgress({ checkouts: [checkout({ dirtyCount: 4, dirtyFiles: ["a.ts"] })] });
+    expect(resumeRows(dirty)).toHaveLength(0);
+    expect(buildStreams(dirty)[0]!.checkout.dirtyCount).toBe(4);
   });
 });
 
-describe("a session row names the PR its checkout is on", () => {
-  const pr: PullRequest = {
-    number: 1016,
-    title: "fix(app): echo the the feature attributes we already store",
-    url: "https://github.com/o/r/pull/1016",
-    graphiteUrl: "https://app.graphite.com/github/pr/o/r/1016",
-    headRepo: "o/r",
-    repo: "owner/<repo>",
-    branch: BRANCH,
-    base: "main",
-    author: "me",
-    isDraft: false,
-    reviewDecision: null,
-    requestedReviewers: [],
-    headSha: "abc",
-    requiredFailures: [],
-    requiredPending: [],
-    mergeable: "MERGEABLE",
-    mergeStateStatus: "BEHIND",
-    ci: "SUCCESS",
-    inMergeQueue: false,
-    mergeQueuedAt: null,
-    updatedAt: "2026-08-11T09:00:00Z",
-    unresolvedThreads: [],
-    lastCommentBy: null,
-    role: "mine",
-    ...({} as Record<string, never>),
+describe("but it rides along on a row that is really owed", () => {
+  const owedPr: PullRequest = {
+    ...quietPr,
+    unresolvedThreads: [
+      {
+        path: "service.ts",
+        isOutdated: false,
+        lastCommentBy: "reviewer-a",
+        lastCommentAt: "2026-08-11T10:00:00Z",
+        lastCommentBody: "is the feature+json safe here?",
+        owed: "me" as const,
+      },
+    ],
   };
-  const open = () =>
-    snap({
-      pullRequests: [pr],
-      referencedIssues: [issue({ state: "In Progress", stateType: "started" })],
-    });
 
-  test("so the row can link to it — half a card without", () => {
-    // "Confirm the feature+json media type on PR 1016" with no way to open 1016.
-    const row = resumeRows(open())[0];
-    expect(row?.pr).toBe(1016);
-    expect(row?.branch).toBe(BRANCH);
-  });
-
-  test("and the PR counts as actionable, so it leaves Blocked", () => {
-    // Otherwise it sits in Blocked as "awaiting review" while a question about it
-    // sits in Next, and the two lists are meant to be disjoint.
-    const s = open();
-    expect(actionablePrNumbers(deriveAttention(s, buildStreams(s))).has(1016)).toBe(true);
-  });
-
-  test("the PR's own title becomes the row's subtitle", () => {
-    expect(resumeRows(open())[0]?.subtitle).toBe(
-      "fix(app): echo the the feature attributes we already store",
-    );
-  });
-
-  test("it is still the session half of a stream merge", () => {
-    // The merge used to identify the session card by it having no PR.
-    const s = open();
-    const merged = deriveAttention(s, buildStreams(s)).find((i) => i.facts.mergedStream);
-    expect(merged).toBeUndefined(); // nothing to merge with: this PR has no blockers
-    // With a blocker on the same PR, the session folds into it rather than
-    // standing beside it.
-    const owed = {
-      ...pr,
-      unresolvedThreads: [
-        {
-          path: "service.ts",
-          isOutdated: false,
-          lastCommentBy: "reviewer-a",
-          lastCommentAt: "2026-08-11T10:00:00Z",
-          lastCommentBody: "is the feature+json safe here?",
-          owed: "me" as const,
-        },
-      ],
-    };
-    const withThread = snap({
-      pullRequests: [owed],
-      referencedIssues: [issue({ state: "In Progress", stateType: "started" })],
-    });
-    const items = deriveAttention(withThread, buildStreams(withThread));
+  test("the blocker leads, the recap is context, the PR titles the row", () => {
+    const s = inProgress({ pullRequests: [owedPr] });
+    const items = rows(s);
     const row = items.find((i) => i.facts.mergedStream);
 
-    // One row, not two: the session no longer stands beside its own PR's blocker.
-    expect(items.filter((i) => i.verb === "RESUME_CLAUDE")).toHaveLength(0);
+    // One row, not two: the session does not stand beside its own PR's blocker.
+    expect(resumeRows(s)).toHaveLength(0);
+    expect(row?.verb).toBe("WRITE_CODE");
     expect(row?.pr).toBe(1016);
-    // The blocker leads, the session's recap rides along, the PR titles the row.
     expect(row?.detail).toContain("reviewer-a commented last");
     expect(row?.detail).toContain("Resolved all three review comments");
-    expect(row?.subtitle).toContain("echo the the feature attributes");
+    expect(row?.subtitle).toContain("echo the feature attributes");
+  });
+
+  test("a recap never leads, even when it outscores the blocker", () => {
+    // RESUME_CLAUDE (72) beats FIX_CI (65), and the ENT-608 row is exactly this
+    // shape — a merged row headlined "pick up where the checkout left off" would
+    // bury the broken check it is carrying.
+    const red = { ...quietPr, ci: "FAILURE" as const, requiredFailures: ["TypeScript CI"] };
+    const s = inProgress({ pullRequests: [red] });
+    const row = rows(s).find((i) => i.facts.mergedStream);
+
+    expect(row?.verb).toBe("FIX_CI");
+    expect(row?.headline).toContain("#1016");
+    expect(row?.detail).toContain("Resolved all three review comments");
   });
 });
 
-describe("but never at the cost of losing real work", () => {
-  test("uncommitted files keep the row", () => {
-    const dirty = snap({ checkouts: [checkout({ dirtyCount: 4, dirtyFiles: ["a.ts"] })] });
-    expect(resumeRows(dirty)).toHaveLength(1);
-  });
-
-  test("so do unpushed commits, and a branch with no upstream", () => {
-    expect(resumeRows(snap({ checkouts: [checkout({ unpushed: 2 })] }))).toHaveLength(1);
-    expect(resumeRows(snap({ checkouts: [checkout({ unpushed: -1 })] }))).toHaveLength(1);
-  });
-
-  test("an open PR on the branch keeps the row", () => {
-    const pr: PullRequest = {
-      number: 1003,
-      title: "feat(app): refetch after partial bulk resolve",
-      url: "https://github.com/o/r/pull/1003",
-      graphiteUrl: "https://app.graphite.com/github/pr/o/r/1003",
-      headRepo: "o/r",
-      repo: "owner/<repo>",
-      branch: BRANCH,
-      base: "main",
-      author: "me",
-      isDraft: false,
-      reviewDecision: null,
-      requestedReviewers: [],
-      headSha: "abc",
-      requiredFailures: [],
-      requiredPending: [],
-      mergeable: "MERGEABLE",
-      mergeStateStatus: "BEHIND",
-      ci: "SUCCESS",
-      inMergeQueue: false,
-      mergeQueuedAt: null,
-      updatedAt: "2026-08-11T09:00:00Z",
-      unresolvedThreads: [],
-      lastCommentBy: null,
-      role: "mine",
-    };
-    expect(resumeRows(snap({ pullRequests: [pr] }))).toHaveLength(1);
-  });
-
-  test("degraded GitHub keeps the row — absence of a PR proves nothing", () => {
-    // The rate-limit class of bug: an empty PR list must never read as "merged".
-    for (const githubHealth of ["failed", "no-details"] as const) {
-      expect(resumeRows(snap({ githubHealth }))).toHaveLength(1);
-    }
-  });
-
-  test("a session waiting on you are never silenced by a closed ticket", () => {
-    // It is asking a question right now; the ticket's state does not answer it.
+describe("the session verbs that are moves keep their rows", () => {
+  test("a waiting session is asking a question, closed ticket or not", () => {
     const waiting = snap({ sessions: [session({ status: "waiting" })] });
-    const items = deriveAttention(waiting, buildStreams(waiting));
+    const items = rows(waiting);
     expect(items.some((i) => i.verb === "UNBLOCK_CLAUDE")).toBe(true);
+  });
+
+  test("and it still names the PR its checkout is on", () => {
+    // The 45696 bug: a session row with no way to open the PR it is about, while
+    // that PR sat in Blocked as "awaiting review".
+    const s = inProgress({ pullRequests: [quietPr], sessions: [session({ status: "waiting" })] });
+    const row = rows(s).find((i) => i.verb === "UNBLOCK_CLAUDE");
+    expect(row?.pr).toBe(1016);
+    expect(row?.subtitle).toBe("fix(app): echo the feature attributes we already store");
+    expect(actionablePrNumbers(rows(s)).has(1016)).toBe(true);
   });
 });

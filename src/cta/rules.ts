@@ -132,6 +132,10 @@ export function deriveAttention(
       } else if (session.status === "idle" && !session.midTurn) {
         // Finished its turn and left the ball with you. `away_summary` is
         // the model's own account of what it did and what is next.
+        //
+        // This card is *context only*: it can ride along on a PR row for the
+        // same branch, and `dropUnfoldedRecaps` deletes it otherwise. See the
+        // comment there for why it stopped being a row of its own.
         const recap = session.awaySummary ?? session.lastAssistantText;
         const pending = session.todos.filter((t) => t.status !== "completed");
 
@@ -146,7 +150,7 @@ export function deriveAttention(
         //
         // Scoped to the card, not the stream: this checkout's PR still deserves
         // its own items.
-        if ((recap || pending.length > 0) && !workIsDone(stream, issue, snapshot.githubHealth)) {
+        if (recap || pending.length > 0) {
           items.push(
             make({
               verb: "RESUME_CLAUDE",
@@ -764,7 +768,7 @@ export function deriveAttention(
   // Each pass skips what an earlier one merged, so nothing is folded twice and no
   // context is thrown away.
   const collapsed = collapseRepeats(
-    collapseStreamWork(collapsePrWork(titled), streams),
+    dropUnfoldedRecaps(collapseStreamWork(collapsePrWork(titled), streams)),
     snapshot.pullRequests,
   );
 
@@ -775,6 +779,34 @@ export function deriveAttention(
   );
   return markWorking(named, streams).sort((a, b) => b.rank - a.rank || b.score - a.score);
 }
+
+/**
+ * A recap is context, not an errand.
+ *
+ * `Pick up where ask-rogo-orca left off` and `Resume ENT-608: watch CI, then PR 3`
+ * were two of four rows on the board, and neither was a move: the first was a
+ * terminal left open on a finished conversation, the second was the session's own
+ * account of work whose next step — CI finishing — nothing here can do. An
+ * `away_summary` says what happened, not what is owed, so a row built from one
+ * reads as a task while asking for nothing.
+ *
+ * `workIsDone()` used to silence the worst of these on positive evidence that the
+ * ticket was closed and the branch pushed. It was not enough: an *open* ticket
+ * with a recap is the common case, and it was noise too.
+ *
+ * So the card is now only ever a passenger. `collapseStreamWork` folds it into a
+ * PR row on the same branch — where it earns its keep, saying "the session in
+ * -blue is already on this" under an imperative that is really owed — and
+ * anything that did not fold is dropped here. Nothing is hidden by it: the
+ * session, its status and its checkout's dirty count are all in Streams, which
+ * is where a thing that is not a task belongs.
+ *
+ * Only the idle-recap verb. A session that is `waiting` is asking a question
+ * right now, and a plan awaiting approval is blocked on you — those are moves,
+ * and they still get their own rows.
+ */
+const dropUnfoldedRecaps = (items: Attention[]): Attention[] =>
+  items.filter((item) => item.verb !== "RESUME_CLAUDE");
 
 /**
  * Flag the rows something is moving on right now.
@@ -951,43 +983,6 @@ export function collapseRepeats(items: Attention[], prs: PullRequest[] = []): At
   return out;
 }
 
-/** Linear state types that mean nobody is expecting anything more. */
-const DONE_STATES = new Set(["completed", "canceled", "duplicate"]);
-
-/**
- * Is the work this stream is about demonstrably finished?
- *
- * Only ever used to silence `RESUME_CLAUDE`. An idle session keeps its recap
- * forever, so "chase the review on 44777/44778" outlived the ticket being marked
- * Done, both PRs merging, and the branch being fully pushed — the session rules
- * never asked whether there was anything left to resume.
- *
- * Every clause is positive evidence, not a hunch:
- *
- *  - Linear says the ticket is Done, canceled or a duplicate;
- *  - the checkout is clean and fully pushed, so nothing local is at risk;
- *  - no PR is open on the branch — and that clause only counts when the PR data
- *    is trustworthy. `githubHealth` short of `ok` means the list may be missing
- *    PRs, and absence is not evidence, so the row stands.
- *
- * Deliberately limited to RESUME_CLAUDE. A session that is *waiting* is asking a
- * question right now, and a closed ticket does not answer it.
- */
-function workIsDone(
-  stream: Stream,
-  issue: LinearIssue | undefined,
-  health: Snapshot["githubHealth"],
-): boolean {
-  if (!issue || !DONE_STATES.has(issue.stateType)) return false;
-  // "Clean and fully pushed" has to be *observed*. When `git status` failed the
-  // counts below are zero because nothing was counted, not because nothing is
-  // there — silencing the row on that would hide real uncommitted work.
-  if (!stream.checkout.gitKnown) return false;
-  if (stream.checkout.dirtyCount !== 0 || stream.checkout.unpushed !== 0) return false;
-  if (health !== "ok") return false;
-  return stream.pr === null;
-}
-
 /**
  * The things that can block one PR, each with the noun it gets on a merged row,
  * in the order they have to be dealt with.
@@ -1154,7 +1149,12 @@ export function collapseStreamWork(items: Attention[], streams: Stream[]): Atten
     // something. Two rows is the honest answer to that, not a merged guess.
     if (session.ticket && pr.ticket && session.ticket !== pr.ticket) continue;
 
-    const base = pr.score >= session.score ? pr : session;
+    // A recap never leads, whatever it scores: it is a passenger by
+    // construction (`dropUnfoldedRecaps`), so a merged row led by one would
+    // headline "pick up where -blue left off" over a PR that is actually
+    // broken. RESUME_CLAUDE (72) outscores FIX_CI (65) and RESOLVE_CONFLICT
+    // (70), so this is reachable, and it was the ENT-608 row.
+    const base = session.verb === "RESUME_CLAUDE" || pr.score >= session.score ? pr : session;
     const other = base === pr ? session : pr;
     replaced.set(base.id, mergeStreamWork(base, other, path.split("/").pop() ?? path));
     folded.add(other.id);

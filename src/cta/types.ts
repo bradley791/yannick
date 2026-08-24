@@ -223,8 +223,9 @@ export const DEFAULT_WEIGHTS: Weights = {
     MERGE: 92,
     REVIEW_PLAN: 90,
     WRITE_CODE: 85,
-    // Finished work waiting to be picked up. Real, but nothing is stalled on it,
-    // so it sits below anything that is actually blocking.
+    // A recap, which never stands on its own row — it only ever rides along on a
+    // PR row for the same branch, and never leads one. The number is kept for
+    // `why`, which still prints the folded half's factors.
     RESUME_CLAUDE: 72,
     // Silent-corruption classes: always surfaced regardless of position.
     PORT_CONFLICT: 80,

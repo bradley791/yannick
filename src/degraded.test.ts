@@ -398,21 +398,14 @@ describe("no card is manufactured from an absence of information", () => {
     expect(items.filter((i) => i.checkoutPath === checkout.path)).toHaveLength(0);
   });
 
-  test("a recap IS evidence, so the card appears", () => {
+  test("and a recap does not rescue it — that is not a task either", () => {
+    // A recap used to be treated as evidence of something to resume. It says what
+    // happened, not what is owed; `resume.test.ts` has the full rule.
     const items = deriveAttention(
       snap(),
       streamFor(session({ awaySummary: "Pushed PR 1005; next is the migration." })),
     );
-    expect(items.filter((i) => i.verb === "RESUME_CLAUDE")).toHaveLength(1);
-  });
-
-  test("outstanding todos are evidence too", () => {
-    const items = deriveAttention(
-      snap(),
-      streamFor(session({ todos: [{ id: "1", subject: "wire the route", status: "pending" }] })),
-    );
-    const card = items.find((i) => i.verb === "RESUME_CLAUDE");
-    expect(card?.suggestedSteps[0]).toContain("wire the route");
+    expect(items.filter((i) => i.verb === "RESUME_CLAUDE")).toHaveLength(0);
   });
 
   test("suppressing the session card does not suppress the checkout's PR items", () => {

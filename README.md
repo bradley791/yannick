@@ -70,7 +70,7 @@ there, so the queue is testable and works with no LLM in the loop.
 |---|---|
 | `REVIEW_PLAN` | a session is `waiting` in plan mode → names the plan file |
 | `UNBLOCK_CLAUDE` | a session is `waiting` — a permission prompt or a question |
-| `RESUME_CLAUDE` | a session finished its turn and left the ball with you, and the work is not already done |
+| `RESUME_CLAUDE` | a session finished its turn and left a recap — **context only**, never a row of its own |
 | `WRITE_CODE` | an unresolved review thread whose last commenter is a human |
 | `REVIEW_PR` | `review-requested:@me`, not a draft, not already approved |
 | `FIX_CI` | rolled-up check state is `FAILURE`/`ERROR` |
@@ -93,29 +93,55 @@ Blocked. That is the disjointness rule doing what it says: something to decide b
 something to wait for, and a question about a PR is not the same as waiting on a
 reviewer for it.
 
+This holds for the session verbs that are *moves* — `UNBLOCK_CLAUDE`,
+`REVIEW_PLAN`. `RESUME_CLAUDE` names its PR too, but it no longer stands as a row,
+so it no longer pulls that PR out of Blocked either — see below.
+
 One consequence to know about: `collapseStreamWork` used to identify the session
 half of a merge by it *having no PR*. It keys on the verb now.
 
-### A recap outlives the work
+### A recap is context, not an errand
 
-`Resume ABC-1125: chase 44777/44778 review` sat in the queue after the ticket was
-marked **Done**, both PRs had merged, and the branch was fully pushed. A session's
-`away_summary` lives as long as the session does, and `RESUME_CLAUDE` never asked
-whether there was anything left to resume — so the row was a memory, and the
-narrator had turned "both PRs are pushed and resolved" into "chase the review".
+Four rows on the board, two of them built from an `away_summary`:
 
-`workIsDone()` now silences it, on positive evidence only:
+- `Pick up where ask-rogo-orca left off` — a terminal left open on a finished
+  conversation, its detail the tail of an answer about a dropdown label.
+- `Resume ENT-608: watch CI, then PR 3` — the session's own account of work whose
+  next step was *CI finishing*, which nothing here can do.
 
-- Linear says the ticket is `completed`, `canceled` or `duplicate`;
-- the checkout is clean and fully pushed, so nothing local is at risk;
-- no PR is open on the branch — and that clause counts **only** when
-  `githubHealth` is `ok`. A degraded PR list may simply be missing the PR, and
-  absence is not evidence, so the row stands.
+Neither asked for anything. A recap says what happened, not what is owed, so a row
+built from one reads as a task and is not one — and it is a task-shaped thing that
+survives as long as the session does.
 
-An unknown ticket keeps its row too: silence requires knowing the work finished,
-not failing to find out. And this is limited to `RESUME_CLAUDE` on purpose — a
-session that is `waiting` is asking a question right now, and a closed ticket does
-not answer it.
+The first attempt at this was `workIsDone()`: silence the row on positive evidence
+that the work had finished — Linear says `completed`/`canceled`/`duplicate`, the
+checkout is clean and fully pushed, and no PR is open on the branch (that last
+clause only when `githubHealth` is `ok`, because absence is not evidence). It fixed
+the `Resume ABC-1125: chase 44777/44778 review` row, which outlived the ticket being
+marked **Done** and both PRs merging. It could not fix the two above: an *open*
+ticket with a recap is the ordinary case, and it is noise too.
+
+So the card is a passenger now, and only a passenger:
+
+- `collapseStreamWork` still folds it into a PR row on the same branch, where it
+  earns its keep — "the session in `-blue` is already on this branch" under an
+  imperative that is genuinely owed.
+- **It never leads that row**, whatever it scores. `RESUME_CLAUDE` (72) outranks
+  `FIX_CI` (65) and `RESOLVE_CONFLICT` (70), so a merged row *would* have
+  headlined "pick up where the checkout left off" over a red required check. That
+  was the ENT-608 shape exactly.
+- `dropUnfoldedRecaps()` deletes any that did not fold, right after that pass and
+  before stacks group.
+
+`workIsDone()` is gone with it: it only ever fired when no PR was open on the
+branch, which is precisely when there is nothing to fold into and the row is
+dropped anyway.
+
+This hides nothing, which is the rule it has to answer to. The session, its status,
+its last activity and its checkout's dirty count are all in **Streams** — the
+honest home for a thing that is not a task. And it is limited to the idle-recap
+verb: a `waiting` session is asking a question right now and a plan awaiting
+approval is blocked on you, so both keep their rows.
 
 ### A review request outlives the need for it
 
@@ -138,6 +164,38 @@ over your own PRs only, so **every** review request came back with
 `reviewDecision: null` and the queue could not tell an untouched PR from an approved
 one. It now covers other people's PRs as well; the review-requested list is short by
 nature, so it costs a handful of REST calls per refresh.
+
+### A PR Graphite is already merging
+
+`Merge #48133 — it is ready` and `Merge the ENT-1396 stack (2 PRs)` were the top
+two rows on the board while Graphite was mid-way through merging both — the second
+attempt, after the first failed CI. There is nothing to do to a queued PR, which
+the `MERGE` rule has always said (`!pr.inMergeQueue`); the flag was simply wrong.
+
+Graphite keeps one running **Merge activity** comment and appends a bullet per
+event, so `readMergeQueue()` read the last bullet as the current state. But the
+bullet after entry is not a state:
+
+```
+* Aug 24, 5:47 PM UTC: `bradley791` added this pull request to the Graphite merge queue.
+* Aug 24, 5:48 PM UTC: CI is running for this pull request on a draft pull request
+  (#48298) due to your merge queue CI optimization settings.
+```
+
+Graphite tests the merge on a throwaway draft PR and says so on the way in, every
+time — 42 of 122 bullets sampled across 60 PRs, the most common line there is. So
+the flag was false on essentially every PR that had ever been queued.
+
+It now walks backwards to the last bullet that *changes membership*, skipping that
+one line by name. Three bullets take a PR out — a user or Graphite removing it,
+requirements not met (`Failed CI (…)`), and `Merged by the Graphite merge queue via
+draft PR` — and an unrecognised bullet counts as out too. That direction is
+deliberate: guessing "not queued" costs a visible, wrong `Merge #X` row, while
+guessing "queued" costs a mergeable PR that appears nowhere at all.
+
+The same flag feeds the **Merge queue** panel, which was empty for the same reason.
+Fixing the read filled it, so the two PRs that left Next are now visible as what
+they are, with the time they were queued.
 
 ### Only blockers earn a row
 
@@ -205,7 +263,7 @@ duplicated this way the day it was found. `collapseStreamWork()` folds them.
 The higher-scoring card is the base, so the surviving imperative is the more
 important move: a session blocked on a permission prompt (95) leads the row and
 carries the owed thread as context, while an owed thread (85) leads it and
-carries the session's recap. Both halves' facts stay in `facts.members`, so
+carries the session's recap. One exception, above: a recap never leads. Both halves' facts stay in `facts.members`, so
 `yannick why <id>` still shows everything either row knew.
 
 It only merges what it can prove, because a wrong merge hides work:

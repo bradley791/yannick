@@ -525,11 +525,27 @@ async function fetchReviewStates(
 /**
  * Read Graphite's merge-queue state from its "Merge activity" comment.
  *
- * The comment accumulates bullets over time — added, removed, merged — so only
- * the LAST one describes the current state. Taking the first would leave a PR
- * pinned in the queue forever after it was pulled out.
+ * The comment accumulates bullets over time, so the current state is the last
+ * one that actually *changes membership* — which is not the same as the last
+ * bullet. `Merge #48133 — it is ready` sat in the queue on a PR Graphite was
+ * already merging, because the entry bullet is followed on every queued PR by
+ *
+ *     CI is running for this pull request on a draft pull request (#48298) due
+ *     to your merge queue CI optimization settings.
+ *
+ * and reading only the final bullet saw that instead. Of 122 bullets across 60
+ * PRs it was the single most common line — the bug fired on every PR that had
+ * ever been queued with CI optimization on.
+ *
+ * So the noise line is skipped by name and everything else is read as a state:
+ * `added this pull request to the … merge queue` puts it in, and the three ways
+ * out (a user or Graphite removing it, requirements not met, merged via the
+ * draft PR) all take it out. An unrecognised bullet counts as *out* rather than
+ * being skipped: the cost of that is a "Merge #X" row on something already
+ * landing, which is visible and wrong. The cost of guessing the other way is a
+ * mergeable PR that never appears at all.
  */
-function readMergeQueue(
+export function readMergeQueue(
   comments: { author?: { login?: string } | null; body?: string }[],
 ): { queued: boolean; at: string | null } {
   const activity = comments
@@ -540,12 +556,18 @@ function readMergeQueue(
   if (!activity) return { queued: false, at: null };
 
   const bullets = activity.split("\n").filter((l) => l.trim().startsWith("*"));
-  const last = bullets[bullets.length - 1] ?? "";
-  const queued = /added this pull request to the .*merge queue/i.test(last);
 
-  // "* **Aug 10, 7:55 PM UTC**: ..." — keep the stamp for an age column.
-  const when = last.match(/\*\*([^*]+)\*\*/)?.[1]?.trim() ?? null;
-  return { queued, at: queued ? when : null };
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const bullet = bullets[i]!;
+    // Queue machinery, not a membership change: Graphite tests the merge on a
+    // throwaway draft PR and says so on the way in.
+    if (/CI is running for this pull request on a draft pull request/i.test(bullet)) continue;
+    if (!/added this pull request to the .*merge queue/i.test(bullet)) break;
+    // "* **Aug 10, 7:55 PM UTC**: ..." — keep the stamp for an age column.
+    return { queued: true, at: bullet.match(/\*\*([^*]+)\*\*/)?.[1]?.trim() ?? null };
+  }
+
+  return { queued: false, at: null };
 }
 
 function toPullRequest(
