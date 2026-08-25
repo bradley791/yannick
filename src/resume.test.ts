@@ -90,6 +90,9 @@ const snap = (over: Partial<Snapshot> = {}): Snapshot => ({
   sessions: [session()],
   checkouts: [checkout()],
   portBlocks: [],
+  spores: [],
+  sporeStatus: "unavailable",
+  sporeUnreadable: [],
   pullRequests: [],
   graphite: [],
   issues: [],
@@ -183,7 +186,13 @@ describe("but it rides along on a row that is really owed", () => {
     ...quietPr,
     unresolvedThreads: [
       {
+        id: "T_service",
         path: "service.ts",
+        line: 42,
+        comments: [
+          { author: "reviewer-a", at: "2026-08-11T10:00:00Z", body: "is the feature+json safe here?" },
+        ],
+        commentCount: 1,
         isOutdated: false,
         lastCommentBy: "reviewer-a",
         lastCommentAt: "2026-08-11T10:00:00Z",

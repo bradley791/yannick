@@ -20,8 +20,7 @@ import {
   readLog,
   saveState,
   tick,
-  killSwitchOn,
-} from "./watch.ts";
+} from "./agents/resolve-conflicts/index.ts";
 import {
   clearDismissed,
   dismiss,
@@ -284,19 +283,8 @@ async function watchCommand(
     return 0;
   }
 
-  const { watchStatus } = await import("./watch.ts");
-  const status = watchStatus();
-  process.stdout.write(
-    `${renderWatch(
-      {
-        ...status,
-        enabled: config.capabilities.resolveConflicts,
-        dryRun: config.watch.dryRun,
-        paused: killSwitchOn(),
-      },
-      await readLog(),
-    )}\n`,
-  );
+  const { currentWatchStatus } = await import("./agents/resolve-conflicts/index.ts");
+  process.stdout.write(`${renderWatch(await currentWatchStatus(), await readLog())}\n`);
   return 0;
 }
 
@@ -315,9 +303,17 @@ function renderWatch(
           ? "dry run — looking, not acting"
           : status.working
             ? `working on ${status.working.branch}`
-            : "idle";
+            // "idle" read as "nothing to do" about a watcher that will act unattended.
+            // The dashboard says so plainly; this had no equivalent.
+            : "live — will act";
 
-  lines.push(`  resolve-conflicts   ${state}`);
+  // Shown in every state, not only the live one: "dry run" and "paused" look the same
+  // whether the last scan was a minute ago or the process wedged an hour back.
+  const scanned = status.lastTickAt
+    ? `last scan ${new Date(status.lastTickAt).toLocaleTimeString()}`
+    : "never scanned";
+
+  lines.push(`  resolve-conflicts   ${state}   ${dim(scanned)}`);
   if (status.detail && !status.working) lines.push(dim(`  ${status.detail}`));
 
   for (const c of status.candidates) {
@@ -331,6 +327,12 @@ function renderWatch(
     // The URL on its own line, the way `yannick prs` prints one: a number you have
     // to go and look up is most of the work of finding it.
     if (c.rootUrl) lines.push(dim(`      ${c.rootUrl}`));
+  }
+
+  if (!log.length) {
+    // No runs must say "no runs". Printing nothing reads as a section that was
+    // omitted, which is a different fact from an agent that has never acted.
+    lines.push("", dim("  no runs yet — it has never resolved a conflict"));
   }
 
   if (log.length) {

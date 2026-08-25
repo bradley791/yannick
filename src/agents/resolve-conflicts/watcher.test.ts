@@ -1,19 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import type { Worktree } from "./collect/gtmeta.ts";
-import { DEFAULT_WATCH, mergeWatch } from "./config.ts";
-import type { OwnedStack } from "./own.ts";
+import type { Worktree } from "../../collect/gtmeta.ts";
+import { DEFAULT_WATCH, mergeWatch } from "../../config.ts";
+import { resolverPath } from "./worktree.ts";
+import type { OwnedStack } from "../../own.ts";
+import { type Candidate, type DecideInput, decide, pickCheckout } from "./decide.ts";
 import {
-  type Candidate,
-  type DecideInput,
   MAX_ATTEMPTS,
   type WatchFile,
-  decide,
   noteAttempt,
   noteOutcome,
-  pickCheckout,
   recordSightings,
-} from "./watch.ts";
-import type { PullRequest } from "./types.ts";
+} from "./state.ts";
+import type { PullRequest } from "../../types.ts";
 
 const NOW = 1_000_000_000;
 
@@ -47,6 +45,7 @@ const state = (over: Partial<WatchFile> = {}): WatchFile => ({
   records: {},
   actions: [],
   breaker: null,
+  lastTickAt: null,
   ...over,
 });
 
@@ -60,6 +59,9 @@ const input = (over: Partial<DecideInput> = {}): DecideInput => ({
   killSwitch: false,
   snapshotAge: 1_000,
   maxSnapshotAgeMs: 600_000,
+  // Settled by default: almost every case here is about some other rung, and a
+  // freshly-started watcher would mask all of them behind one reason.
+  sinceStart: Number.POSITIVE_INFINITY,
   health: "ok",
   sessionsWorking: false,
   worktrees: [wt("b1")],
@@ -208,32 +210,122 @@ describe("noteOutcome — the breaker", () => {
   });
 });
 
+describe("the settle window", () => {
+  /**
+   * Split out of the old two-minute first-tick delay. That delayed the *scan*, so the
+   * panel said "not started" for two minutes after every restart — a board about
+   * in-flight work showing nothing. The hazard was only ever about acting.
+   */
+  test("refuses to act inside the window, and says how long is left", () => {
+    const c = candidate("b1");
+    const d = decide(
+      input({ candidates: [c], state: confirmed(c), sinceStart: 30_000, worktrees: [wt("b1")] }),
+    );
+    expect(d.act).toBe(false);
+    expect(!d.act && d.why).toContain("settling after restart");
+    expect(!d.act && d.why).toContain("90s");
+  });
+
+  test("acts once the window has passed", () => {
+    const c = candidate("b1");
+    const d = decide(
+      input({ candidates: [c], state: confirmed(c), sinceStart: 130_000, worktrees: [wt("b1")] }),
+    );
+    expect(d.act).toBe(true);
+  });
+
+  // `yannick watch --once` is a decision you just made by hand; there is nothing to
+  // settle from, so the loop's protection must not silently apply to it.
+  test("a one-shot tick has nothing to settle from", () => {
+    const c = candidate("b1");
+    const d = decide(
+      input({
+        candidates: [c],
+        state: confirmed(c),
+        sinceStart: Number.POSITIVE_INFINITY,
+        worktrees: [wt("b1")],
+      }),
+    );
+    expect(d.act).toBe(true);
+  });
+
+  test("settleMs 0 removes the window entirely", () => {
+    const c = candidate("b1");
+    const d = decide(
+      input({
+        candidates: [c],
+        state: confirmed(c),
+        sinceStart: 0,
+        worktrees: [wt("b1")],
+        config: mergeWatch({ settleMs: 0 }),
+      }),
+    );
+    expect(d.act).toBe(true);
+  });
+});
+
 describe("pickCheckout", () => {
   test("uses the worktree holding the stack when everything is clean", () => {
-    const picked = pickCheckout([pr(1, "b1")], [wt("b1"), wt("other")]);
+    const picked = pickCheckout([pr(1, "b1")], [wt("b1"), wt("other")], "b1");
     expect("checkout" in picked && picked.checkout).toBe("/w/b1");
   });
 
   test("refuses when the target tree has any work, tracked or not", () => {
-    expect("why" in pickCheckout([pr(1, "b1")], [wt("b1", { dirtyTracked: 1 })])).toBe(true);
-    expect("why" in pickCheckout([pr(1, "b1")], [wt("b1", { untracked: 1 })])).toBe(true);
+    expect("why" in pickCheckout([pr(1, "b1")], [wt("b1", { dirtyTracked: 1 })], "b1")).toBe(true);
+    expect("why" in pickCheckout([pr(1, "b1")], [wt("b1", { untracked: 1 })], "b1")).toBe(true);
   });
 
   // The shared object store is the reason: a restack here can reach a dirty tree
   // that is nowhere near this stack.
   test("refuses when any other worktree is dirty", () => {
-    const picked = pickCheckout([pr(1, "b1")], [wt("b1"), wt("other", { dirtyTracked: 3 })]);
+    const picked = pickCheckout([pr(1, "b1")], [wt("b1"), wt("other", { dirtyTracked: 3 })], "b1");
     expect("why" in picked && picked.why).toContain("other worktree");
   });
 
   test("refuses when the stack is spread across two worktrees", () => {
-    const picked = pickCheckout([pr(1, "b1"), pr(2, "b2")], [wt("b1"), wt("b2")]);
+    const picked = pickCheckout([pr(1, "b1"), pr(2, "b2")], [wt("b1"), wt("b2")], "b1");
     expect("why" in picked && picked.why).toContain("spread across");
   });
 
-  test("refuses rather than borrowing when nothing holds the stack", () => {
-    const picked = pickCheckout([pr(1, "b1")], [wt("unrelated")]);
+  /**
+   * The rule this replaces. It used to refuse outright, which was right about not
+   * borrowing someone else's tree and wrong about the conclusion — the watcher sat
+   * at thirteen sightings and zero attempts against a real conflict because of it.
+   */
+  test("asks for a disposable worktree when nothing holds the stack", () => {
+    const picked = pickCheckout([pr(1, "b1")], [wt("unrelated")], "b1");
+    expect("create" in picked && picked.create.branch).toBe("b1");
+    expect("create" in picked && picked.create.path).toBe(resolverPath("b1"));
+  });
+
+  // Creating a tree does not make the shared object store any less shared, so the
+  // hazard that blocks borrowing has to block creating too.
+  test("still refuses to create while another worktree is dirty", () => {
+    const picked = pickCheckout([pr(1, "b1")], [wt("unrelated", { dirtyTracked: 2 })], "b1");
     expect("why" in picked).toBe(true);
+  });
+
+  // Both paths, because a leftover lands on either side of the holder/bystander
+  // split depending on whether it is the branch being retried.
+  test("names a retained resolver tree on this branch", () => {
+    const stale = wt("b1", { dirtyTracked: 1 });
+    stale.path = resolverPath("b1");
+    const picked = pickCheckout([pr(1, "b1")], [stale], "b1");
+    expect("why" in picked && picked.why).toContain(resolverPath("b1"));
+    expect("why" in picked && picked.why).toContain("previous resolution");
+  });
+
+  test("names a retained resolver tree left by another stack", () => {
+    const stale = wt("someone-elses-branch", { dirtyTracked: 1 });
+    stale.path = resolverPath("someone-elses-branch");
+    const picked = pickCheckout([pr(1, "b1")], [wt("b1"), stale], "b1");
+    expect("why" in picked && picked.why).toContain("previous resolution");
+  });
+
+  test("a branch with slashes becomes one directory", () => {
+    const path = resolverPath("bradley/ent-608-a_b");
+    expect(path.includes("bradley/ent-608")).toBe(false);
+    expect(path.endsWith("bradley-ent-608-a_b")).toBe(true);
   });
 });
 

@@ -1,3 +1,4 @@
+import type { Spore, SporesResult } from "./collect/spores.ts";
 /**
  * The single shared contract. Collectors produce pieces of a Snapshot; the CLI,
  * the server, and the CTA rules all consume it. Nothing else is a public type.
@@ -170,7 +171,21 @@ export type ReviewDecision =
 export type Owed = "me" | "reviewer" | "unknown";
 
 export interface ReviewThread {
+  /**
+   * The GraphQL node id, which is what a reply or a resolve is addressed to.
+   *
+   * Nullable because a degraded detail fetch yields threads without one, and a thread
+   * that cannot be addressed must be visible as unanswerable rather than silently
+   * skipped — an agent that cannot reply to it should say so.
+   */
+  id: string | null;
   path: string | null;
+  /** Line in the file, when the thread is anchored to one. */
+  line: number | null;
+  /** The conversation in order, up to the first ten. */
+  comments: { author: string | null; at: string; body: string }[];
+  /** How many it really has. Larger than `comments.length` means truncated. */
+  commentCount: number;
   isOutdated: boolean;
   lastCommentBy: string | null;
   lastCommentAt: string | null;
@@ -270,6 +285,12 @@ export interface Snapshot {
   sessions: ClaudeSession[];
   checkouts: Checkout[];
   portBlocks: PortBlock[];
+  /** Isolated local stacks from the product repo's own tool. See `collect/spores.ts`. */
+  spores: Spore[];
+  /** Whether the tool answered. "none" and "could not ask" are different facts. */
+  sporeStatus: SporesResult["status"];
+  /** Slugs whose manifest could not be parsed. They still hold their slots. */
+  sporeUnreadable: string[];
   pullRequests: PullRequest[];
   graphite: GraphiteBranch[];
   issues: LinearIssue[];

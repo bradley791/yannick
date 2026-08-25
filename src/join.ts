@@ -2,6 +2,7 @@ import { DEFAULT_REPO } from "./config.ts";
 import { collectSessions } from "./collect/sessions.ts";
 import { attributionRoots, collectCheckouts, collectPortBlocks } from "./collect/repos.ts";
 import { collectGraphite } from "./collect/graphite.ts";
+import { collectSpores } from "./collect/spores.ts";
 import { collectPullRequests, fetchPrStates } from "./collect/github.ts";
 import { collectLinear, collectLinearByIdentifiers } from "./collect/linear.ts";
 import type {
@@ -49,7 +50,7 @@ export async function collectSnapshot(): Promise<Snapshot> {
   const repo =
     checkoutsResult.checkouts.find((c) => c.repo)?.repo ?? DEFAULT_REPO;
 
-  const [github, graphite] = await Promise.all([
+  const [github, graphite, spores] = await Promise.all([
     collectPullRequests(repo, {
       branches: checkoutsResult.checkouts
         .map((c) => c.branch)
@@ -57,6 +58,7 @@ export async function collectSnapshot(): Promise<Snapshot> {
       linkedPrNumbers: linear.issues.flatMap((i) => i.prNumbers),
     }),
     collectGraphite(checkoutsResult.checkouts),
+    collectSpores(checkoutsResult.checkouts),
   ]);
 
   // Any PR that Linear links but the search did not return: ask about it
@@ -88,6 +90,9 @@ export async function collectSnapshot(): Promise<Snapshot> {
     sessions: sessions.sessions,
     checkouts: checkoutsResult.checkouts,
     portBlocks: resolvePortOwnership(ports.portBlocks, checkoutsResult.checkouts, extraRoots),
+    spores: spores.spores,
+    sporeStatus: spores.status,
+    sporeUnreadable: spores.unreadable,
     orcaReachable: checkoutsResult.orcaReachable,
     pullRequests: github.pullRequests,
     graphite: graphite.graphite,
@@ -104,6 +109,7 @@ export async function collectSnapshot(): Promise<Snapshot> {
       ...sessions.errors,
       ...checkoutsResult.errors,
       ...ports.errors,
+      ...spores.errors.map((message) => ({ source: "spore ls", message })),
       ...github.errors,
       ...graphite.errors,
       ...linear.errors,

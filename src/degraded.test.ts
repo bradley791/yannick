@@ -39,6 +39,9 @@ function snap(over: Partial<Snapshot> = {}): Snapshot {
     sessions: [],
     checkouts: [],
     portBlocks: [],
+    spores: [],
+    sporeStatus: "unavailable",
+    sporeUnreadable: [],
     pullRequests: [],
     graphite: [],
     issues: [issue()],
@@ -111,17 +114,9 @@ describe("a review request outlives the need for it", () => {
 describe("bookkeeping drift is reported, not queued", () => {
   // "Post status update on ABC-1197" sat among real work. Nothing was waiting on
   // it, and the same fact was already on screen in the Drift panel.
-  const noWork = snap({ issues: [issue({ prNumbers: [] })] });
-
-  test("a ticket in the wrong state is still detected", () => {
-    expect(findDrift(noWork, []).some((d) => d.kind === "ticket-no-branch")).toBe(true);
-  });
-
-  test("but it produces no queue row", () => {
-    const items = deriveAttention(noWork, []);
-    expect(items.some((i) => i.verb === "COMMENT_LINEAR")).toBe(false);
-    expect(items.some((i) => i.ticket === "ABC-1167")).toBe(false);
-  });
+  // The "started ticket with no branch" rule that used to anchor this block is gone
+  // (see `findDrift`) — it fired on doc tickets that were correct as they were. What
+  // the block is really about survives below: bookkeeping is reported, never queued.
 
   test("a PR with no ticket is reported too, not queued", () => {
     // "Link a ticket to #1017" was the same chore in a different costume: plenty
@@ -182,10 +177,6 @@ describe("a ticket is never called stale on missing evidence", () => {
     const hit = findDrift(s, []).find((d) => d.kind === "ticket-stale-vs-pr");
     expect(hit?.ticket).toBe("ABC-1167");
     expect(hit?.summary).toContain("merged");
-  });
-
-  test("a ticket with a linked PR is never 'no branch or PR anywhere'", () => {
-    expect(findDrift(snap(), []).filter((d) => d.kind === "ticket-no-branch")).toHaveLength(0);
   });
 });
 

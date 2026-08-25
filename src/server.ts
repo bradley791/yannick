@@ -41,8 +41,17 @@ import {
   readLog,
   startWatcher,
   tick,
-  watchStatus,
-} from "./watch.ts";
+  currentWatchStatus,
+} from "./agents/resolve-conflicts/index.ts";
+import {
+  KILL_SWITCH_PATH as COMMENTS_KILL_SWITCH,
+  type CommentsStatus,
+  type LogLine as CommentsLogLine,
+  currentCommentsStatus,
+  readLog as readCommentsLog,
+  startCommentAgent,
+  tick as commentsTick,
+} from "./agents/reply-comments/index.ts";
 import type { Attention } from "./cta/types.ts";
 import type { PullRequest, Snapshot } from "./types.ts";
 import type { Stream } from "./join.ts";
@@ -72,6 +81,8 @@ export interface Payload {
   capabilities: Record<string, boolean>;
   /** The background watcher: what it is doing, and what it has done. */
   watch: { status: WatchStatus; log: LogLine[] };
+  /** The comment agent, same shape. A third agent is a third key, not a new panel. */
+  comments: { status: CommentsStatus; log: CommentsLogLine[] };
 }
 
 /**
@@ -140,7 +151,8 @@ async function unavailable(
     // Nothing was asked of a terminal, so nothing can be claimed about one.
     terminal: "unknown",
     capabilities: config.capabilities as unknown as Record<string, boolean>,
-    watch: { status: watchStatus(), log: await readLog() },
+    watch: { status: await currentWatchStatus(), log: await readLog() },
+    comments: { status: await currentCommentsStatus(), log: await readCommentsLog() },
   };
 }
 
@@ -192,7 +204,8 @@ async function build(): Promise<{ payload: Payload; items: Attention[] }> {
       workspaces,
       terminal: term.name,
       capabilities: config.capabilities as unknown as Record<string, boolean>,
-    watch: { status: watchStatus(), log: await readLog() },
+    watch: { status: await currentWatchStatus(), log: await readLog() },
+    comments: { status: await currentCommentsStatus(), log: await readCommentsLog() },
     },
     items: withNarration,
   };
@@ -268,6 +281,21 @@ const server = Bun.serve({
       if (paused) await Bun.write(KILL_SWITCH_PATH, "paused by the dashboard\n");
       else await unlink(KILL_SWITCH_PATH).catch(() => {});
       return json({ ok: true, paused });
+    }
+
+    if (url.pathname === "/api/comments/pause" && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as { paused?: boolean };
+      const paused = body.paused !== false;
+      if (paused) await Bun.write(COMMENTS_KILL_SWITCH, "paused by the dashboard\n");
+      else await unlink(COMMENTS_KILL_SWITCH).catch(() => {});
+      return json({ ok: true, paused });
+    }
+
+    if (url.pathname === "/api/comments/run-now" && req.method === "POST") {
+      const status = await commentsTick({
+        getSnapshot: async (age) => (await getPayload(age)).snapshot,
+      });
+      return json({ ok: true, status });
     }
 
     if (url.pathname === "/api/watch/run-now" && req.method === "POST") {
@@ -831,5 +859,9 @@ function json(body: unknown, status = 200): Response {
 // AND `watch.dryRun` is explicitly false — two separate opt-ins — so starting it
 // here costs a probe every ten minutes and nothing else.
 startWatcher({ getSnapshot: async (age) => (await getPayload(age)).snapshot });
+// The second agent. Inert on the same two independent opt-ins — `replyComments` and
+// `comments.dryRun: false` — and paused by its own file, so stopping one never
+// silently stops the other.
+startCommentAgent({ getSnapshot: async (age) => (await getPayload(age)).snapshot });
 
 process.stdout.write(`Yannick serving http://127.0.0.1:${server.port}\n`);

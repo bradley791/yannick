@@ -797,6 +797,17 @@ so a stack you are not looking at goes conflicted and you find out when you try 
 submit it. The watcher probes for that every ten minutes and, when it is allowed to,
 hands the resolution to a headless agent.
 
+It lives whole in `src/agents/resolve-conflicts/` — probe, state, the pure decision
+ladder, its task text and allowlist, its worktree, and the loop — behind an `index.ts`
+that is the only thing `server.ts` and `cli.ts` import. That boundary is the point: a
+second agent should be a sibling directory and one more line, not a second set of
+edits threaded through the surfaces, and the panel was already built as a list for the
+same reason. Two things stay outside it on purpose. `own.ts`, because rule 5 binds
+every agent and not just this one. And every mutation, which still goes through
+`actions.ts` — an agent names the grant that authorises it and calls the primitive
+there, so "what may mutate, and under which capability" remains one file you can read
+rather than a habit each new agent has to remember.
+
 This is the only thing in yannick that acts with nobody watching, which is a real
 departure from **rule 3** — everything else opens a terminal and types, so you can
 see it and interrupt it. The escape hatch is `resolveConflicts`, and what makes it
@@ -867,10 +878,57 @@ can destroy. So the census comes straight from `git worktree list` rather than f
 the tree is refused unless it is completely clean, no other worktree has tracked
 changes, and no session anywhere in the repo is mid-turn.
 
-If no worktree holds the stack, it **skips**. It does not borrow one: that means
-abandoning whatever branch that tree was on, and a member branch checked out
-somewhere else is something git refuses anyway. A dedicated resolver worktree is the
-answer to that, and is not built yet.
+If no worktree holds the stack, it **makes one**. It still does not borrow: that
+means abandoning whatever branch that tree was on, and a member branch checked out
+somewhere else is something git refuses anyway. But refusing outright was the wrong
+conclusion from a right premise, and it was not a theoretical cost — measured on this
+machine, the watcher sat at **thirteen sightings and zero attempts** against a real
+conflict on #45367, because the stack simply was not checked out anywhere. It paid
+the entire cost of the worktree model and collected none of the benefit.
+
+### The resolver worktree
+
+A tree made for one resolution, at `$STATE/resolver/<branch>`, removed when the run
+verifies clean.
+
+It is **not** `orca worktree create`, and cannot be: that always mints a *new* branch
+and has no flag that checks out an existing one (measured — see
+`createWorktreeCommand`). So this is the orchestrator running `git worktree add`,
+which rule 3 otherwise forbids, and it earns the exception on the same ground
+`createWorktree` does — it is purely **additive**. One directory, no existing tree
+touched, no setup script, no branch created, and `git worktree remove` undoes it
+completely. Note it is strictly *less* invasive than the `createWorktree` capability
+already granted, which does run arbitrary project shell and does name a branch.
+
+Gated on `resolveConflicts`, not on a third capability. It only ever happens inside a
+run that grant has already authorised, and a separate opt-in would mean the fix
+silently does not apply to anyone who had already granted the first two.
+
+Four rules that are not obvious:
+
+- **`$STATE`, never `~/source`.** A directory under `YANNICK_SOURCE_ROOT` is
+  discovered by `collectCheckouts()` and would appear on the board as one of your
+  checkouts — the wrong story entirely for a tree that lives for one resolution.
+  `git worktree list` still sees it, which is what the safety rules actually need.
+- **A failed run keeps its tree.** Everything `verify()` refuses on — a rebase still
+  in progress, a tree still dirty — is a state you need to be able to look at, and
+  `git worktree remove --force` would delete the evidence. The log line says where it
+  was left. Removal is deliberately not `--force`, so a tree git still thinks is
+  dirty fails loudly instead of vanishing quietly.
+- **A leftover is never reused.** Its contents are whatever the last agent left
+  behind, which is the one starting state nothing here can reason about. It is also
+  named in the refusal, on *both* paths — a stale tree is usually on the branch being
+  retried, which makes it the holder rather than a bystander, and without that the
+  common case reports "`<branch>` has uncommitted work" about a directory you have
+  never opened and did not know existed.
+- **Creating does not weaken the dirty-elsewhere rule.** A restack in a tree we are
+  about to make reaches every other worktree exactly as far, because the object store
+  is shared. That check now runs before the no-holder case as well as after it.
+
+The cost is `node_modules`: a fresh worktree has none, so the task text gains a line
+telling the agent to `bun install` first. Without it the type check and tests fail
+instantly for a reason that has nothing to do with the conflict — and the agent is
+told that a failing test it did not cause means stop.
 
 ### The allowlist is the enforcement
 
@@ -888,6 +946,20 @@ arbitrary arguments. The subcommand narrowing is what matters, far more than
 The task text tells it that **stopping is the successful outcome**: nobody is
 watching, there is no one to ask, and a tree left mid-rebase with `gt continue` still
 working is recoverable in a way that a forced resolution is not.
+
+### Settling, not sleeping
+
+Restarting the server mid-task must not dispatch an agent into the tree you are
+sitting in. That used to be a two-minute delay on the whole first tick — which also
+delayed *probing*, so for two minutes after every restart the panel said "not
+started" and showed nothing. On a board whose entire purpose is in-flight work, that
+is a worse failure than the one it was avoiding, and it is the opposite of the rule
+this watcher states everywhere else: probing always runs, only acting is gated.
+
+So the first scan now runs five seconds after start, and the protection moved into
+`decide` as `watch.settleMs` (default two minutes, `0` to disable). It gates acting
+alone, it reports itself by name with the time remaining, and a one-shot
+`yannick watch --once` is exempt — that is a decision you just made by hand.
 
 ### Two opt-ins, three kill switches
 
@@ -910,6 +982,102 @@ A silently wrong resolution. A conflict is loud; a plausible merge that drops ha
 someone's change compiles, passes the type check, passes the tests and lands. Nothing
 here detects that. **This system's safety rests on the review that comes after it,
 not on the tests it runs before pushing.**
+
+## The comment agent
+
+The second thing here that acts unattended, and the first that **speaks in public
+under your name**. That difference sets its whole shape. The conflict watcher's worst
+day is a bad force-push, and the reflog undoes it. This one's worst day is a
+confidently wrong answer to a colleague, and nothing undoes that — a correction is
+another comment, not an erasure.
+
+### It cannot post
+
+The agent's allowlist is read-only: `gh pr view`/`diff`, `git log`/`show`/`blame`,
+`Read`, `Grep`, `Glob`. No `Edit`, no `gh pr comment`. It returns a **verdict** —
+answer or escalate, with the text — and the orchestrator posts it through
+`replyToThread`, whose body is `Scrubbed`.
+
+That is the point. Rule 2 notes that an agent which posts can only be *told* not to
+leak a checkout name, because no type can reach a prompt. An agent that hands its text
+back can be typechecked. The worst a confused run can do is produce a verdict the
+orchestrator declines to act on.
+
+### It answers the review bot first
+
+`comments.audience` decides whose comments it may answer, and it defaults to
+**`review-bots`** — Cursor, and nobody else. `humans` is the mirror image and `all` is
+both, and an unrecognised value falls back to the narrow setting, the same asymmetry
+`dryRun` uses.
+
+The reason to start there is that the cost of being wrong is different in kind. A
+wrong sentence addressed to a machine is a wrong sentence; the same sentence addressed
+to a colleague is your judgement on display in a repo they work in. Triaging Cursor's
+false positives is also genuinely useful — one that stays open is noise on the review
+for everyone who reads it afterwards.
+
+The task text is a different job in that mode, not a softer one. It is told the
+finding may well be wrong and to say concretely why, citing the code, and to resolve
+when it is. It is also told, in as many words, **never to claim something has been
+fixed** — it cannot change code, and "fixed in the latest commit" is both a lie and
+exactly what a human would plausibly write there. A finding that might be right is
+handed back, because a real bug is not something a read-only agent gets to close.
+
+Our own agent logins and infra bots are unanswerable under every setting: one is a
+loop, the other is not asking anything.
+
+### Answering is the narrow path, not the default
+
+`decide` is the usual ladder. What is different is the probe, which refuses far more
+than it accepts, and says so for each one: the reviewer is the one owed; no thread id
+(a degraded fetch, so it *cannot* be answered rather than needs no answer); the thread
+is outdated, so the code it points at has moved; a bot spoke last; the thread was
+truncated; the thread is more than four comments, which is a disagreement rather than
+a question. Every refusal is listed on the panel — a thread nobody will look at is
+still a thread someone is waiting on.
+
+The task text then requires all of: the code itself answers it, you can point at the
+specific lines, no code change is owed, no product decision, no guessing at intent.
+Anything else escalates, and escalating is stated as the successful outcome.
+
+### Reply and resolve are two grants
+
+`replyComments` and `resolveThreads`, never one. A wrong reply is recoverable in
+public — you post a correction and both are visible. Resolving removes the thread from
+the reviewer's default view, so a wrong resolve does not read as a mistake, it reads
+as agreement, and the person who pays is the reviewer who never learns their point
+went unanswered. The reply is also posted *before* any resolve, and a failed resolve
+does not fail the reply: an answered-but-untidy thread beats a thread silently closed
+with nothing said.
+
+### One answer per thread state, forever
+
+The record key is the thread id plus its last comment's timestamp. A reviewer replying
+again mints a new key and earns a fresh answer; a key already answered can never be
+answered twice. Two replies to one question is the most visible failure available to
+this agent, so it is made unrepresentable rather than merely unlikely.
+
+Two sightings before acting, as with conflicts, and for the same reason: you may be
+typing the answer yourself right now.
+
+### Escalation goes through Gmail, with no credential
+
+An unconfident thread is emailed to `comments.escalateTo`. There is no SMTP secret:
+the mail goes out through the Gmail MCP connector, which a headless `claude -p` can
+reach — verified, `claude.ai Gmail -> connected` in a `-p` run.
+
+The reviewing agent does **not** get that tool. MCP tools cannot be narrowed by
+argument the way `Bash(git diff *)` can, so `send_message` in its allowlist would mean
+"may email anyone, anything". Instead the orchestrator spawns a separate process whose
+only tool is `send_message`, whose recipient and body are fixed before it starts, and
+which has no Bash, no Read and no repo. The model is a transport adapter.
+
+The orchestrator sends it rather than the agent for the same reason it writes the log:
+escalation happens when the agent was unsure or failed, which is exactly when its own
+follow-through is worth least. With `escalateTo` unset, escalation still happens — it
+just reaches the board and not an inbox, and the agent is told so, because one that
+believes it can hand a thread to a human when nobody is listening will hand over
+threads that then sit unread.
 
 ## The one hard rule
 

@@ -1,5 +1,5 @@
-import { run, runOut } from "../sh.ts";
-import type { GtBranch } from "./gtmeta.ts";
+import { run, runOut } from "../../sh.ts";
+import type { GtBranch } from "../../collect/gtmeta.ts";
 
 /**
  * Will restacking this branch conflict?

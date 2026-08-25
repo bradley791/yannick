@@ -129,6 +129,23 @@ export interface Capabilities {
   /** Reply to a GitHub review thread. Also scrubbed. */
   replyGithub: boolean;
   /**
+   * Let the comment agent answer review threads unattended.
+   *
+   * Separate from `replyGithub`, which is the supervised button. This one speaks in
+   * your name on a shared repo with nobody watching, which is a different promise.
+   */
+  replyComments: boolean;
+  /**
+   * Let it mark a thread resolved.
+   *
+   * A third grant rather than part of the second, because the two are not the same
+   * risk. A wrong reply is recoverable — you post a correction and the reviewer sees
+   * both. Resolving hides the thread from the reviewer's default view, so a wrong
+   * resolve does not read as a mistake; it reads as agreement, and it is the reviewer
+   * who pays for it.
+   */
+  resolveThreads: boolean;
+  /**
    * `orca worktree create` — a new branch and a new directory, made headlessly.
    *
    * The one exception to "the orchestrator opens a terminal and types", and gated
@@ -153,6 +170,8 @@ export const DEFAULT_CAPABILITIES: Capabilities = {
   resolveConflicts: false,
   commentLinear: false,
   replyGithub: false,
+  replyComments: false,
+  resolveThreads: false,
   createWorktree: false,
 };
 
@@ -164,7 +183,14 @@ export const DEFAULT_CAPABILITIES: Capabilities = {
  * grants permission to actually do it unattended. One never implies the other, for
  * the same reason no capability implies another.
  */
-export interface WatchConfig {
+/**
+ * The knobs every unattended loop has.
+ *
+ * Shared rather than copied, because a second agent that quietly grew its own
+ * `dryRun` with the opposite default is exactly the failure this repo keeps writing
+ * rules about. One shape, one merge, one asymmetry.
+ */
+export interface AgentLoopConfig {
   /**
    * Do everything except spawn the agent — probe, ownership, every gate, and the
    * record — then report what it *would* have done.
@@ -179,6 +205,20 @@ export interface WatchConfig {
   intervalMs: number;
   /** Ceiling on unattended force-pushes in a rolling hour. */
   maxActionsPerHour: number;
+  /**
+   * How long after the watcher starts before it may *act*.
+   *
+   * Restarting the server in the middle of your own work should not immediately
+   * dispatch an agent into the tree you are sitting in. This used to be a two-minute
+   * delay on the whole first tick, which also delayed *probing* — so for two minutes
+   * after every restart the panel said "not started" and showed you nothing, which is
+   * the opposite of what a board about in-flight work is for. Now the first scan runs
+   * at once and only the acting waits, which is the same rule this file already states
+   * everywhere else: probing always runs, only acting is gated.
+   *
+   * `0` acts as soon as everything else allows.
+   */
+  settleMs: number;
   /**
    * The one repo this watches, as `owner/name`.
    *
@@ -195,11 +235,54 @@ export interface WatchConfig {
   repo: string | null;
 }
 
+// eslint-disable-next-line @typescript-eslint/no-empty-interface
+export interface WatchConfig extends AgentLoopConfig {}
+
+/**
+ * Whose comments this agent may answer.
+ *
+ * `review-bots` is the default and the conservative one. Cursor's findings are real
+ * review, so triaging its false positives is useful work — and a wrong answer goes to
+ * a machine, where it costs an incorrect sentence and nothing else. Answering a
+ * colleague is the same machinery pointed somewhere it can embarrass you, so it is a
+ * separate decision you make later rather than the one you get by default.
+ *
+ * Our own agent logins and infra bots are never answerable under any setting: one is
+ * a loop, the other is not asking anything.
+ */
+export type CommentAudience = "review-bots" | "humans" | "all";
+
+/** The comment agent's loop, plus the one thing only it needs. */
+export interface CommentsConfig extends AgentLoopConfig {
+  audience: CommentAudience;
+  /**
+   * Where a thread it will not answer is escalated.
+   *
+   * Null means escalation is off, and the agent is told so — an agent that believes
+   * it can hand a thread back when it cannot would answer things it should not.
+   */
+  escalateTo: string | null;
+}
+
 export const DEFAULT_WATCH: WatchConfig = {
   dryRun: true,
+  settleMs: 2 * 60_000,
   intervalMs: 10 * 60_000,
   maxActionsPerHour: 2,
   repo: null,
+};
+
+export const DEFAULT_COMMENTS: CommentsConfig = {
+  dryRun: true,
+  settleMs: 2 * 60_000,
+  // Slower than the watcher on purpose. A conflict blocks you the moment it exists; a
+  // review comment has already waited for a human to write it, and answering four
+  // minutes sooner is worth nothing against answering a thread twice.
+  intervalMs: 15 * 60_000,
+  maxActionsPerHour: 4,
+  repo: null,
+  escalateTo: null,
+  audience: "review-bots",
 };
 
 export interface Config {
@@ -208,6 +291,7 @@ export interface Config {
   /** Attention ids to hide, with an expiry timestamp. */
   snoozed: Record<string, number>;
   watch: WatchConfig;
+  comments: CommentsConfig;
 }
 
 /**
@@ -226,6 +310,7 @@ export async function loadConfig(): Promise<Config> {
       weights: DEFAULT_WEIGHTS,
       snoozed: {},
       watch: { ...DEFAULT_WATCH },
+      comments: { ...DEFAULT_COMMENTS },
     };
   }
 
@@ -238,6 +323,7 @@ export async function loadConfig(): Promise<Config> {
       weights: DEFAULT_WEIGHTS,
       snoozed: {},
       watch: { ...DEFAULT_WATCH },
+      comments: { ...DEFAULT_COMMENTS },
     };
   }
 
@@ -246,6 +332,7 @@ export async function loadConfig(): Promise<Config> {
     weights: mergeWeights(parsed.weights),
     snoozed: pruneSnoozed(parsed.snoozed),
     watch: mergeWatch(parsed.watch),
+    comments: mergeComments(parsed.comments),
   };
 }
 
@@ -261,21 +348,48 @@ function mergeCapabilities(input: unknown): Capabilities {
 }
 
 /** Only an explicit `false` leaves dry-run; everything else stays dry. */
-export function mergeWatch(input: unknown): WatchConfig {
-  if (!input || typeof input !== "object") return { ...DEFAULT_WATCH };
-  const partial = input as Partial<WatchConfig>;
+export /**
+ * The shared half of every loop's config.
+ *
+ * `dryRun` keeps its inverted rule here for both agents: everywhere else in this file
+ * only an explicit `true` counts because the dangerous direction is on. Here the
+ * dangerous direction is off, so a malformed value, a typo or a missing key all leave
+ * it dry — and `YANNICK_WATCH_DRY_RUN=1` can force it on for every agent at once,
+ * while nothing in the environment can turn it off.
+ */
+function mergeAgentLoop<T extends AgentLoopConfig>(input: unknown, defaults: T): T {
+  const partial = (input && typeof input === "object" ? input : {}) as Partial<AgentLoopConfig>;
   return {
-    // The env var can only ever force dry-run ON. There is deliberately no way to
-    // go live from the environment: turning this loose is a decision that belongs
-    // in a file you had to open, not in a shell one-liner.
+    ...defaults,
     dryRun: process.env.YANNICK_WATCH_DRY_RUN === "1" ? true : partial.dryRun !== false,
-    intervalMs: Math.max(60_000, numberOr(partial.intervalMs, DEFAULT_WATCH.intervalMs)),
-    maxActionsPerHour: Math.max(
-      0,
-      numberOr(partial.maxActionsPerHour, DEFAULT_WATCH.maxActionsPerHour),
-    ),
+    intervalMs: Math.max(60_000, numberOr(partial.intervalMs, defaults.intervalMs)),
+    settleMs: Math.max(0, numberOr(partial.settleMs, defaults.settleMs)),
+    maxActionsPerHour: Math.max(0, numberOr(partial.maxActionsPerHour, defaults.maxActionsPerHour)),
     repo: typeof partial.repo === "string" && partial.repo.trim() ? partial.repo.trim() : null,
   };
+}
+
+function mergeComments(input: unknown): CommentsConfig {
+  const base = mergeAgentLoop(input, DEFAULT_COMMENTS);
+  const partial = (input && typeof input === "object" ? input : {}) as Partial<CommentsConfig>;
+  const to = typeof partial.escalateTo === "string" ? partial.escalateTo.trim() : "";
+  // Shape-checked, not merely non-empty: a typo'd address is an escalation that
+  // silently goes nowhere, which is the one failure escalation exists to prevent.
+  const audience = partial.audience;
+  return {
+    ...base,
+    escalateTo: /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to) ? to : null,
+    // An unrecognised value falls back to the narrow setting, never the wide one —
+    // the same asymmetry `dryRun` uses, for the same reason.
+    audience:
+      audience === "humans" || audience === "all" || audience === "review-bots"
+        ? audience
+        : DEFAULT_COMMENTS.audience,
+  };
+}
+
+export function mergeWatch(input: unknown): WatchConfig {
+  return mergeAgentLoop(input, DEFAULT_WATCH);
 }
 
 function mergeWeights(input: unknown): Weights {

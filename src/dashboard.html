@@ -132,13 +132,24 @@
   .body::-webkit-scrollbar { width: 7px; }
   .body::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
 
-  #queue { grid-area: queue; }
+  /* Left column: Next takes the slack, the two reference lists sit under it. */
+  .main { grid-area: queue; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .main > .panel { flex: 0 0 auto; }
+  #queue { flex: 1 1 auto; min-height: 120px; }
   /* Flex rather than fixed grid rows: Blocked takes the slack, and a collapsed
      panel shrinks to its header instead of holding empty space open. */
   .side { grid-area: side; display: flex; flex-direction: column; gap: 8px; min-height: 0; }
   .side > .panel { flex: 0 0 auto; }
-  /* Blocked is the one list that grows; the rest size to content. */
-  #blocked-panel { flex: 1 1 auto; min-height: 84px; }
+  /* Background agents is top-right and the one that grows: it is the only panel whose
+     content is unbounded — two agents, their queues, and what they have skipped — and
+     it is the one you are reading when something is acting unattended. */
+  /* Nothing in this column claims the slack any more, so every panel sizes to its
+     content and the spare pixels collect at the bottom — under the two panels that
+     matter least, which is the only place empty space is free. Giving the slack to a
+     panel instead put 400px of nothing inside whichever one held it. */
+  #agents-panel { flex: 0 1 auto; min-height: 120px; max-height: 52%; }
+  #spores-panel { flex: 0 1 auto; max-height: 24%; }
+  #blocked-panel { flex: 0 1 auto; max-height: 30%; }
 
   /* ---- collapsible panels (native <details>) ---- */
   details.panel > summary {
@@ -228,12 +239,23 @@
 
   /* The watcher's pause control. Same restraint as .part button: it is a safety
      valve, not the panel's call to action. */
+  /* ---- Background agents, as a table ---- */
   #agents button {
-    float: right; font: inherit; font-size: 10px; cursor: pointer;
+    font: inherit; font-size: 10px; cursor: pointer;
     background: none; color: var(--mute);
     border: 1px solid var(--line); border-radius: 4px; padding: 0 5px;
   }
   #agents button:hover { border-color: var(--acc); color: var(--acc); }
+  /* The run-history toggle is a link, not a control. It would otherwise inherit the
+     pause button's box, which reads as two things you can press. */
+  #agents .parts-toggle { border: 0; padding: 0; font-family: var(--mono); color: var(--faint); }
+  /* An agent's own row opens a group; everything under it belongs to that agent, so
+     only the group gets a rule. `.part-row` already drops the sub-row borders. */
+  #agents tbody tr:not(.part-row) > td { border-top: 1px solid var(--line); }
+  #agents tbody tr:first-child > td { border-top: 0; }
+  /* Numbers are the point of this table, so they line up rather than merely appear. */
+  #agents td:nth-child(4), #agents td:nth-child(5) { text-align: right; font-variant-numeric: tabular-nums; }
+  #agents th:nth-child(4), #agents th:nth-child(5) { text-align: right; }
 
   .acts { display: flex; gap: 4px; align-items: center; white-space: nowrap; }
   .acts a, .acts button {
@@ -332,6 +354,8 @@
     body { overflow: auto; }
     .app { height: auto; grid-template-columns: 1fr; grid-template-areas: "head" "queue" "side"; }
     #queue { min-height: 60vh; }
+    .main, .side { display: flex; flex-direction: column; }
+    #agents-panel { flex: 0 0 auto; }
     .side { grid-template-rows: auto auto auto; }
     .panel { max-height: 70vh; }
   }
@@ -348,22 +372,13 @@
     <button id="refresh" title="Refresh now (r)" aria-label="Refresh now"><span id="spin">↻</span><span id="countdown"></span></button>
   </div>
 
+  <div class="main">
   <section class="panel" id="queue">
     <h2>Next <span class="n" id="queue-n"></span>
       <button class="newtask" data-new-task title="Borrow a clean checkout, put it on an up-to-date main, and open a Claude session in auto mode with nothing loaded — for work the queue does not know about yet.">new task</button>
     </h2>
     <div class="body" id="queue-body"></div>
   </section>
-
-  <div class="side">
-    <!-- The complement to Next: Next is what he can act on, this is what he is
-         waiting on other people for. -->
-    <section class="panel" id="blocked-panel">
-      <h2>Blocked <span class="n" id="blocked-n"></span>
-        <span class="hint" style="margin-left:auto;text-transform:none;letter-spacing:0;font-weight:400;font-size:10px;color:var(--faint)">waiting on someone else</span>
-      </h2>
-      <div class="body"><table id="blocked"></table></div>
-    </section>
 
     <!-- Landing on its own. Separate from Blocked because nobody is waiting. -->
     <section class="panel" id="mq-panel">
@@ -383,12 +398,32 @@
       <div class="body"><table id="tickets"></table></div>
     </details>
 
-    <!-- The one thing here that acts with nobody watching, so it says what it is
-         doing while it does it. An agent that force-pushes must never be visible
-         only in a log you have to go and find. -->
+  </div>
+
+  <div class="side">
+    <!-- Top of the column, and the one panel allowed to grow. Two agents act with
+         nobody watching, so this says what they are doing while they do it — an agent
+         that force-pushes or speaks in public must never be visible only in a log you
+         have to go and find. A table because the numbers only mean anything compared:
+         seen 2x/2 next to seen 12x/2 is the whole story, and prose hid it. -->
     <section class="panel" id="agents-panel">
       <h2>Background agents <span class="n" id="agents-n"></span></h2>
-      <div class="body" id="agents"></div>
+      <div class="body"><table id="agents"></table></div>
+    </section>
+
+    <section class="panel" id="spores-panel">
+      <h2>Spores <span class="n" id="spores-n"></span></h2>
+      <div class="sub-note">Isolated local stacks, one per slot. Nine slots exist.</div>
+      <div class="body" id="spores"></div>
+    </section>
+
+    <!-- The complement to Next: Next is what he can act on, this is what he is
+         waiting on other people for. -->
+    <section class="panel" id="blocked-panel">
+      <h2>Blocked <span class="n" id="blocked-n"></span>
+        <span class="hint" style="margin-left:auto;text-transform:none;letter-spacing:0;font-weight:400;font-size:10px;color:var(--faint)">waiting on someone else</span>
+      </h2>
+      <div class="body"><table id="blocked"></table></div>
     </section>
 
     <section class="panel" id="mismatch-panel">
@@ -397,11 +432,6 @@
       <div class="body" id="drift"></div>
     </section>
 
-    <section class="panel">
-      <h2>Local dev servers <span class="n" id="ports-n"></span></h2>
-      <div class="sub-note">Which checkout owns each running instance's ports.</div>
-      <div class="body" id="ports"></div>
-    </section>
   </div>
 </div>
 <div class="toast" id="toast"></div>
@@ -789,94 +819,109 @@ function renderDrift(drift) {
  * Built as a list even though there is one agent today, because a second one should
  * be a new row rather than a new panel.
  */
-function renderAgents(watch) {
-  const status = (watch && watch.status) || null;
-  const log = (watch && watch.log) || [];
-  if (!status) {
-    $("agents-n").textContent = "";
-    $("agents").innerHTML = '<div class="empty">No watcher running.</div>';
+/**
+ * The background agents panel.
+ *
+ * An off agent must LOOK off rather than be absent: a missing row reads as "nothing
+ * to do" when the truth is "not running", which is exactly the confusion the rest of
+ * this board exists to prevent. So every state gets a line.
+ *
+ * Now genuinely a list. It was built as one while there was a single agent, on the
+ * bet that a second should be a new row rather than a new panel — `reply-comments`
+ * is that second agent, and the bet held: each one supplies a name, a status of the
+ * same shape, its own log, and its own pause endpoint.
+ */
+function renderAgents(agents) {
+  const live = agents.filter((a) => a.status);
+  $("agents-n").textContent = live.filter((a) => a.status.working).length || "";
+
+  if (!live.length) {
+    $("agents").innerHTML = '<tbody><tr><td class="empty">No agents running.</td></tr></tbody>';
     return;
   }
 
-  const working = status.working;
-  $("agents-n").textContent = working ? "1" : "";
+  const rows = [];
+  for (const agent of live) rows.push(...agentRows(agent));
+  $("agents").innerHTML =
+    `<thead><tr>
+      <th>agent</th><th>state</th><th>target</th><th>seen</th><th>tried</th><th>last scan</th><th></th>
+    </tr></thead><tbody>${rows.join("")}</tbody>`;
+}
 
-  let state;
-  let cls = "faint";
-  if (!status.enabled) state = "off · capability not granted";
-  else if (status.paused) state = "paused";
-  else if (status.breaker) { state = "halted · " + status.breaker.reason; cls = "bad"; }
-  else if (working) { state = "working " + since(working.since); cls = ""; }
-  else if (status.dryRun) state = "dry run · looking, not acting";
+function agentState(status) {
+  const working = status.working;
+  if (!status.enabled) return { text: "off · not granted", cls: "faint" };
+  if (status.paused) return { text: "paused", cls: "faint" };
+  if (status.breaker) return { text: "halted", cls: "bad", title: status.breaker.reason };
+  if (working) return { text: "working " + since(working.since), cls: "ok" };
+  if (status.dryRun) return { text: "dry run", cls: "faint", title: "looking, not acting" };
   // "idle" alone read as "nothing to do" on a panel whose whole point is that it
   // WILL act unattended. Say so, and say when it next looks.
-  else state = status.nextTickAt
-    ? "live · will act · next scan " + relative(status.nextTickAt)
-    : "live · will act";
+  return {
+    text: status.nextTickAt ? "live · next " + relative(status.nextTickAt) : "live · will act",
+    cls: "",
+    title: "This agent will act without asking.",
+  };
+}
 
-  const target = working
-    ? `${prLink(working.rootPr, working.rootUrl)} <span class="mono faint">${esc(short(working.branch))}</span>`
-    : "";
+/**
+ * One agent: a header row, then a row per thing it can see.
+ *
+ * Sub-rows reuse `.part-row`, the same shape Blocked uses for the PRs under a grouped
+ * row, so the columns line up across agents. That alignment is the entire reason this
+ * stopped being prose — `seen 2×/2` beside `seen 12×/2` is the story, and a paragraph
+ * per line hid it.
+ */
+function agentRows(agent) {
+  const status = agent.status;
+  const log = agent.log || [];
+  const st = agentState(status);
+  const rows = [];
 
-  const pause = `<button data-watch-pause="${status.paused ? "off" : "on"}" title="${
-    status.paused ? "Let the watcher run again" : "Stop the watcher without restarting anything"
-  }">${status.paused ? "resume" : "pause"}</button>`;
+  const pause = `<button data-agent-pause="${esc(agent.pause)}" data-paused="${status.paused ? "1" : "0"}"
+    title="${status.paused ? "Let it run again" : "Stop it without restarting anything"}"
+    >${status.paused ? "resume" : "pause"}</button>`;
 
-  const rows = [
-    `<div class="line"><span class="mono">resolve-conflicts</span>
-      &nbsp;<span class="${cls}">${esc(state)}</span> ${target}
-      <span style="float:right">${pause}</span></div>`,
-  ];
+  const queued = (status.candidates || []).length;
+  const key = "log-" + agent.name;
+  const open = expanded.has(key);
+  const runs = log.length
+    ? `<button class="parts-toggle" data-expand="${esc(key)}">${log.length} run${log.length === 1 ? "" : "s"} ${open ? "▾" : "▸"}</button>`
+    : `<span class="faint" title="Every attempt is appended to its log before and after it runs, so an empty history means nothing has ever been started.">no runs</span>`;
 
-  // What it can see but is not acting on. This is the half that would otherwise be
-  // invisible, and it is the half worth reading.
-  for (const c of status.candidates || []) {
-    const ready = c.sightings >= c.threshold;
-    const parts = [
-      `<span title="${esc(c.paths.join("\n"))}">${c.paths.length} file${c.paths.length === 1 ? "" : "s"}</span>`,
-      `<span title="Consecutive scans that found this exact conflict. ${c.threshold} are needed before it may act."
-        class="${ready ? "" : "faint"}">seen ${c.sightings}×/${c.threshold}</span>`,
-    ];
-    // The number that explains the behaviour. A count that keeps restarting looks
-    // like progress; saying how often it restarted is the only way to tell.
-    if (c.resets) {
-      parts.push(`<span class="bad" title="The conflict's identity is branch+head+base, so every time the base branch moves the count starts over. It has restarted ${c.resets} time(s) — if that keeps happening faster than the scan interval, it can never reach ${c.threshold}.">reset ${c.resets}×</span>`);
-    }
-    parts.push(
-      c.attempts
-        ? `<span title="Resolution runs attempted so far.">tried ${c.attempts}×${c.lastOutcome ? " · " + esc(c.lastOutcome) : ""}</span>`
-        : `<span class="faint" title="No resolution run has ever been started for this conflict.">never tried</span>`,
-    );
-    rows.push(`<div class="ref" style="margin-left:12px">${prLink(c.rootPr, c.rootUrl)} ${esc(short(c.branch))}
-      · ${parts.join(" · ")}</div>`);
-  }
-  // Only worth a line when it says something the state line did not — "off" and
-  // "paused" already explain themselves, and repeating them reads as two problems.
-  // Previously suppressed whenever the state line "explained itself", which meant
-  // the one line saying WHY nothing is happening disappeared in exactly the states
-  // where you most want it. Now it is always shown, labelled as a reason, because
-  // `decide` returns the FIRST failing rung — it is a reason, not the reason.
-  const explained = !status.enabled || status.paused || status.breaker;
-  if (status.detail && !working && !explained) {
-    rows.push(`<div class="ref" style="margin-left:12px"><span class="faint">holding —</span>
-      ${esc(status.detail)}<span class="faint" title="The gates are checked in order and the first failure is reported, so clearing this one may reveal another.">, first of any others</span></div>`);
-  }
+  rows.push(`<tr>
+    <td class="name mono">${esc(agent.name)}</td>
+    <td class="${st.cls}" title="${esc(st.title || "")}">${esc(st.text)}</td>
+    <td class="trunc mute" title="${esc(status.detail || "")}">${queued
+      ? queued + " queued"
+      : `<span class="faint">${esc(status.detail || "nothing queued")}</span>`}</td>
+    <td></td>
+    <td>${runs}</td>
+    <td class="faint mono" title="When the last scan finished. Probing runs on every tick even when the agent may not act — this is the last time it LOOKED.">${esc(lastScan(status.lastTickAt))}</td>
+    <td>${pause}</td>
+  </tr>`);
 
-  if (log.length) {
-    const open = expanded.has("watch-log");
-    rows.push(`<div class="sub"><button class="parts-toggle" data-expand="watch-log"
-      title="${open ? "Hide" : "Show"} what it has done">${log.length} run${log.length === 1 ? "" : "s"} ${open ? "▾" : "▸"}</button></div>`);
-    if (open) {
-      rows.push(log.map((l) => `<div class="part">
-        <span class="mono faint">${esc(time(l.at))}</span>
-        <span class="title" title="${esc(l.detail || "")}">${esc(short(l.branch))}</span>
-        <span class="${l.outcome === "resolved" ? "ok" : l.outcome === "would-act" ? "faint" : "bad"}">${esc(l.outcome)}</span>
-        <span class="faint">${l.durationMs ? Math.round(l.durationMs / 1000) + "s" : ""}</span>
-      </div>`).join(""));
-    }
+  for (const c of status.candidates || []) rows.push(agent.candidate(c));
+
+  // Threads it can see and will not touch. Without these, "nothing queued" means two
+  // different things: nothing to do, and plenty to do that it refuses.
+  for (const sk of status.skipped || []) {
+    rows.push(`<tr class="part-row"><td></td><td class="faint">skipped</td>
+      <td class="trunc mute" title="${esc(sk.path || "")}">${prLink(sk.pr, sk.prUrl)} ${esc(tail(sk.path, 28))}</td>
+      <td colspan="3" class="faint trunc" title="${esc(sk.why)}">${esc(sk.why)}</td><td></td></tr>`);
   }
 
-  $("agents").innerHTML = rows.join("");
+  if (open && log.length) {
+    for (const l of log) rows.push(agent.logLine(l));
+  }
+
+  return rows;
+}
+
+/** Long paths are unrecognisable from the front; the file name is the part you know. */
+function tail(path, n) {
+  const p = String(path || "");
+  return p.length <= n ? p : "…" + p.slice(-n);
 }
 
 /**
@@ -901,33 +946,93 @@ function since(ms) {
   return mins < 1 ? "just now" : mins + "m";
 }
 
+/**
+ * When the last scan finished.
+ *
+ * Shown in every state, not only the live one. "Is it still looking?" is the first
+ * question this panel has to answer, and a state line alone cannot: "dry run" and
+ * "paused" both look identical whether the last scan was a minute ago or the process
+ * wedged an hour back. `never scanned` is its own answer, and distinguishes a watcher
+ * that has just restarted from one that is running.
+ */
+function lastScan(ms) {
+  if (!ms) return "never scanned";
+  const ago = since(ms);
+  return "last scan " + time(ms) + (ago === "just now" ? " · just now" : " · " + ago + " ago");
+}
+
 function relative(ms) {
   const mins = Math.round((ms - Date.now()) / 60000);
   return mins <= 0 ? "now" : "in " + mins + "m";
 }
 
-function renderPorts(blocks) {
-  const list = blocks || [];
-  $("ports-n").textContent = list.length || "";
-  if (!list.length) {
-    $("ports").innerHTML = '<div class="empty">Nothing running.</div>';
+/**
+ * The spores panel.
+ *
+ * Replaces "Local dev servers", which answered "which checkout owns these ports" —
+ * a question spores make moot by giving each slot its own band. The port-contention
+ * alarm it existed for is not lost: that is a PORT_CONFLICT row in the queue at
+ * urgency `now`, which is where a live hazard belongs anyway.
+ *
+ * A slot is the scarce thing — there are nine — so a dead spore still holding one is
+ * the row worth reading, and it carries the exact command that frees it.
+ */
+function renderSpores(spores, status, unreadable) {
+  const list = spores || [];
+  const broken = unreadable || [];
+  $("spores-n").textContent = list.length || "";
+
+  // Rule 1 on one panel: a tool that did not answer must never render as "none
+  // running". Those are different facts and only one of them is good news.
+  if (status === "failed") {
+    $("spores").innerHTML = `<div class="line"><span class="bad">Could not read spores.</span>
+      <span class="faint">\`spore ls --json\` did not answer — this is not the same as none running.</span></div>`;
+    return;
+  }
+  if (status === "unavailable") {
+    $("spores").innerHTML = '<div class="empty">No checkout here has the spore tool.</div>';
+    return;
+  }
+  if (!list.length && !broken.length) {
+    $("spores").innerHTML = '<div class="empty">No spores. All nine slots free.</div>';
     return;
   }
 
-  $("ports").innerHTML = list.map((b) => {
-    const owners = (b.owners || []).map((o) => o.split("/").pop());
-    if (b.contended) {
-      // The brad-local trap: two checkouts sharing one instance's ports serves
-      // mixed code from two branches with no error anywhere.
-      return `<div class="line alarm"><strong>Instance ${b.index} spans ${b.owners.length} checkouts</strong>
-        — ${esc(owners.join(", "))}. It may be serving mixed code from two branches.
-        <div class="ref" style="margin-top:3px">${b.listeners.map((l) =>
-          `${l.port}→${esc(String(l.checkout || l.cwd || "?").split("/").pop())}`).join(" · ")}</div></div>`;
-    }
-    return `<div class="line"><span class="mono faint">instance ${b.index}</span>
-      &nbsp;${esc(owners.join(", ") || "unattributed")}
-      <span class="faint">· ${b.listeners.length} port${b.listeners.length > 1 ? "s" : ""}</span></div>`;
-  }).join("");
+  const rows = list.map((s) => {
+    const app = s.appUrl
+      ? `<a href="${esc(s.appUrl)}" target="_blank" rel="noopener">${esc(String(s.appUrl).replace(/^https?:\/\//, ""))}</a>`
+      : '<span class="faint">no app port</span>';
+    const p = s.ports || {};
+    const infra = [
+      p.postgres ? "pg " + p.postgres : null,
+      p.redis ? "redis " + p.redis : null,
+      p.temporal ? "temporal " + p.temporal : null,
+    ].filter(Boolean).join(" · ");
+
+    const head = `<div class="line"><span class="mono faint">slot ${esc(String(s.slot))}</span>
+      &nbsp;<strong>${esc(s.slug)}</strong> ${app}
+      <span class="faint">· ${esc(infra)}</span></div>`;
+
+    const branch = `<div class="ref" style="margin-left:12px">${esc(short(s.branch || "—"))}</div>`;
+
+    // The tool's own words and its own fix. Neither is paraphrased: a command you
+    // can read but not trust is worse than no command.
+    const dead = s.problem
+      ? `<div class="ref" style="margin-left:12px"><span class="bad">✗ ${esc(s.problem)}</span>${
+          s.fix ? `<div class="mono faint" style="margin-top:2px">${esc(s.fix)}</div>` : ""
+        }</div>`
+      : "";
+
+    return head + branch + dead;
+  });
+
+  // A manifest too broken to parse still occupies one of the nine.
+  for (const slug of broken) {
+    rows.push(`<div class="line"><span class="bad">⚠ ${esc(slug)}</span>
+      <span class="faint">— unreadable manifest, still holding its slot</span></div>`);
+  }
+
+  $("spores").innerHTML = rows.join("");
 }
 
 async function jump(path, workspaces) {
@@ -1081,8 +1186,66 @@ function render() {
   renderBlocked(p.blocked || []);
   renderMergeQueue(p.mergeQueue || []);
   renderDrift(p.drift);
-  renderPorts(p.snapshot.portBlocks);
-  renderAgents(p.watch);
+  renderSpores(p.snapshot.spores, p.snapshot.sporeStatus, p.snapshot.sporeUnreadable);
+  renderAgents([
+    {
+      name: "resolve-conflicts",
+      status: p.watch && p.watch.status,
+      log: (p.watch && p.watch.log) || [],
+      pause: "/api/watch/pause",
+      candidate: (c) => {
+        const ready = c.sightings >= c.threshold;
+        // The number that explains the behaviour. A conflict's identity is
+        // branch+head+base, so a moving trunk mints a new one and restarts the count;
+        // a streak resetting faster than the scan interval never reaches the
+        // threshold, and only this says so.
+        const resets = c.resets
+          ? ` <span class="bad" title="The conflict's identity is branch+head+base, so every time the base branch moves the count starts over. It has restarted ${c.resets} time(s).">\u21bb${c.resets}</span>`
+          : "";
+        return `<tr class="part-row">
+          <td></td>
+          <td class="faint">conflict</td>
+          <td class="trunc mute" title="${esc(c.paths.join("\n"))}">${prLink(c.rootPr, c.rootUrl)}
+            ${esc(short(c.branch))} <span class="faint">· ${c.paths.length} file${c.paths.length === 1 ? "" : "s"}</span></td>
+          <td class="mono ${ready ? "" : "faint"}" title="Consecutive scans that found this exact conflict. ${c.threshold} are needed before it may act.">${c.sightings}/${c.threshold}${resets}</td>
+          <td class="mono ${c.attempts ? "" : "faint"}" title="${c.attempts ? "Resolution runs attempted so far." : "No resolution run has ever been started for this conflict."}">${c.attempts ? c.attempts + "\u00d7" + (c.lastOutcome ? " " + esc(c.lastOutcome) : "") : "never"}</td>
+          <td colspan="2"></td>
+        </tr>`;
+      },
+      logLine: (l) => `<tr class="part-row">
+        <td></td>
+        <td class="mono faint">${esc(time(l.at))}</td>
+        <td class="trunc mute" title="${esc(l.detail || "")}">${prLink(l.rootPr, null)} ${esc(short(l.branch))}</td>
+        <td colspan="2" class="${l.outcome === "resolved" ? "ok" : l.outcome === "would-act" ? "faint" : "bad"}">${esc(l.outcome)}</td>
+        <td class="faint mono">${l.durationMs ? Math.round(l.durationMs / 1000) + "s" : ""}</td>
+        <td></td>
+      </tr>`,
+    },
+    {
+      name: "reply-comments",
+      status: p.comments && p.comments.status,
+      log: (p.comments && p.comments.log) || [],
+      pause: "/api/comments/pause",
+      candidate: (c) => `<tr class="part-row">
+        <td></td>
+        <td class="faint">${esc(c.reviewer || "unknown")}</td>
+        <td class="trunc mute" title="${esc(c.path || "")}">${prLink(c.pr, c.prUrl)} ${esc(tail(c.path, 26))}</td>
+        <td class="mono ${c.sightings >= c.threshold ? "" : "faint"}" title="Consecutive scans that found this exact thread state. ${c.threshold} are needed before it may answer.">${c.sightings}/${c.threshold}</td>
+        <td class="mono ${c.attempts ? "" : "faint"}">${c.attempts ? c.attempts + "\u00d7" + (c.lastOutcome ? " " + esc(c.lastOutcome) : "") : "never"}</td>
+        <td colspan="2"></td>
+      </tr>`,
+      // The posted text is the tooltip, not the outcome. This agent speaks in your
+      // name, and "what did it actually say" is the only question that matters after.
+      logLine: (l) => `<tr class="part-row">
+        <td></td>
+        <td class="mono faint">${esc(time(l.at))}</td>
+        <td class="trunc mute" title="${esc(l.posted || l.detail || "")}">${prLink(l.pr, null)} ${esc(tail(l.path, 26))}</td>
+        <td colspan="2" class="${l.outcome === "replied" || l.outcome === "replied-and-resolved" ? "ok" : l.outcome === "escalated" ? "" : l.outcome === "would-act" ? "faint" : "bad"}">${esc(l.outcome)}</td>
+        <td class="faint mono">${l.durationMs ? Math.round(l.durationMs / 1000) + "s" : ""}</td>
+        <td></td>
+      </tr>`,
+    },
+  ]);
 
   const health = p.snapshot.githubHealth;
   if (health !== "ok" && !p.snapshot._healthNoted) {
@@ -1317,20 +1480,21 @@ document.addEventListener("click", async (e) => {
     nt.disabled = false;
     return;
   }
-  const wp = e.target.closest("[data-watch-pause]");
+  const wp = e.target.closest("[data-agent-pause]");
   if (wp) {
     // Pausing must be one click and must survive a reload, so it posts to the
-    // server rather than flipping anything in this page's memory.
-    const paused = wp.dataset.watchPause === "on";
+    // server rather than flipping anything in this page's memory. Each agent owns
+    // its own endpoint and its own switch file — pausing one never pauses the other.
+    const paused = wp.dataset.paused !== "1";
     wp.disabled = true;
     try {
-      const r = await fetch("/api/watch/pause", {
+      const r = await fetch(wp.dataset.agentPause, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ paused }),
       });
       const out = await r.json();
-      toast(out.paused ? "Watcher paused" : "Watcher resumed");
+      toast(out.paused ? "Agent paused" : "Agent resumed");
       await load(true);
     } catch (err) { toast(err.message); wp.disabled = false; }
     return;

@@ -34,7 +34,9 @@ after touching anything under `src/` except `dashboard.html`.
 | **Linear** | GraphQL, `LINEAR_API_KEY` | no tickets, no priority ranking |
 | **Graphite** | `gt state` for stack topology, `.graphite_pr_info` for URLs | stacks still group — `stackRoot()` walks PR base refs from GitHub |
 | **Terminal** | `TerminalDriver` in `terminal.ts`, cmux implementation in `cmux.ts` | falls back to `manual`: hand-offs hand you the command to paste |
-| **Ports** | `lsof`, to catch one dev instance serving two checkouts' code | set `YANNICK_PORT_BASES=` empty to switch the rule off |
+| **Email** | the Gmail MCP connector, reached by a single-purpose `claude -p` — no SMTP credential | escalations show on the board only, and say so |
+| **Spores** | `spore ls --json` in whichever checkout ships the tool — isolated local stacks, one per slot | the panel says so; `failed` is never rendered as "none running" |
+| **Ports** | `lsof`, to catch one dev instance serving two checkouts' code. No panel — it surfaces as a `PORT_CONFLICT` queue row | set `YANNICK_PORT_BASES=` empty to switch the rule off |
 
 **The terminal is the only seam expected to vary.** Nothing outside `terminal.ts`
 imports `cmux.ts`. To support tmux, implement seven methods; the routes, rules and
@@ -58,6 +60,9 @@ Local conventions, all env-overridable: `YANNICK_SOURCE_ROOT` (default `~/source
 ```
 collect/*  →  join.ts  →  cta/rules.ts  →  cta/narrate.ts  →  server.ts / cli.ts
  one source    streams     facts→verbs      prose only         dashboard, CLI
+
+agents/<name>/  ────────────────────────────────────────────→  server.ts / cli.ts
+ one agent, whole: probe, state, decide, task, worktree, loop
 ```
 
 - **`cta/rules.ts`** is the product: deterministic facts→verb, no model, fully
@@ -66,8 +71,18 @@ collect/*  →  join.ts  →  cta/rules.ts  →  cta/narrate.ts  →  server.ts 
 - **`cta/narrate.ts`** may only reword `headline`/`detail`/`suggestedSteps`. It can
   never add, drop, reorder or reclassify a row, and some headlines are pinned
   against it outright.
-- **`actions.ts`** holds every mutation and every agent task text. Capabilities
-  default false; outbound bodies are a branded `Scrubbed` type.
+- **`actions.ts`** holds every mutation, agent-run included. Capabilities default
+  false; outbound bodies are a branded `Scrubbed` type. Agents do not run git or spawn
+  processes of their own — they call the primitives here and name the grant that
+  authorises them, so "what may mutate" stays one file rather than one file per agent.
+- **`agents/<name>/`** is one background agent, entire: what it probes, what it
+  remembers, the pure ladder that decides, what it tells the model, and its loop.
+  `index.ts` is the only thing the surfaces import, so a second agent is a sibling
+  directory and one more line — not an edit to `server.ts` or the panel. Two today:
+  `agents/resolve-conflicts/` and `agents/reply-comments/`. What is deliberately *not*
+  in there is anything that binds every agent — `own.ts` (rule 5) and the mutations
+  above. Each has its own state file, its own log and its own `*.off` switch, so
+  pausing one never silently pauses the other.
 - **`handoffs.ts` + `terminal.ts`** are the delegation path: write the task to a
   file, type a short command into a terminal, remember what was handed where.
 
@@ -97,13 +112,17 @@ what makes them useful. Fine to share inside the company; scrub before publishin
 2. **Never leak a checkout name.** `-blue`/`-red` suffixes are local. Outbound
    bodies take `Scrubbed`, so a raw string will not compile; `scrubOutbound()`
    throws on what it cannot rewrite. Agent tasks that post are told the same rule in
-   prose, since no type can reach them.
+   prose, since no type can reach them — which is why `reply-comments` is read-only
+   and returns its text as data instead: routed back through the orchestrator, the
+   type reaches it after all. Prefer that shape for anything new that speaks.
 3. **The orchestrator runs no git.** It opens a terminal and *types*, so everything
    happens in front of the user and can be interrupted. Headless mutation is gated,
    and exactly one grant permits it unattended: `resolveConflicts`, used only by the
    conflict watcher. Everything that grant may do is written down in README
-   **§ The watcher**. The watcher's own `git fetch` of the trunk is the one read-path
-   exception — it writes a remote-tracking ref and nothing else.
+   **§ The watcher**. Two narrow git writes sit under that grant: the watcher's own
+   `git fetch` of the trunk, which writes a remote-tracking ref and nothing else, and
+   `git worktree add`/`remove` for the disposable resolver tree, which is additive and
+   touches nothing that already exists. Both are documented where the grant is.
 4. **Nothing hides work.** Silencing a row needs positive evidence it is done, and a
    merged row lists every blocker it stands for. This binds the watcher to itself: a
    watcher that is off must *look* off on the board rather than be absent, and every

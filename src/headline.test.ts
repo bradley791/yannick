@@ -15,7 +15,11 @@ import type { Stream } from "./join.ts";
 const TITLE = "fix(app): honor the attribute on write and read";
 
 const thread = (path: string): ReviewThread => ({
+  id: `T_${path}`,
   path,
+  line: 10,
+  comments: [{ author: "cursor", at: "2026-08-11T10:00:00Z", body: "409 on write" }],
+  commentCount: 1,
   isOutdated: false,
   lastCommentBy: "cursor",
   lastCommentAt: "2026-08-11T10:00:00Z",
@@ -56,6 +60,9 @@ const snap = (prs: PullRequest[]): Snapshot => ({
   sessions: [],
   checkouts: [],
   portBlocks: [],
+  spores: [],
+  sporeStatus: "unavailable",
+  sporeUnreadable: [],
   pullRequests: prs,
   graphite: [],
   issues: [],

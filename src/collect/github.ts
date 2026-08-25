@@ -43,6 +43,28 @@ const INFRA_BOTS = new Set([
 /** Automated reviewer. Its findings are real work, but it is not a human waiting. */
 const REVIEW_BOTS = new Set(["cursor", "cursor[bot]"]);
 
+/**
+ * Who left a comment, at the granularity that decides whether it can be answered.
+ *
+ * `isBot` collapses four different things into one boolean, which is right for "is a
+ * human waiting" and wrong for "may an agent reply to this". Cursor's findings are
+ * answerable — they are automated review, and a wrong answer to a machine costs
+ * nothing. `github-actions` is not asking anything, and our own agent talking to
+ * itself is a loop. Those are three different answers, so this returns three.
+ */
+export type Commenter = "agent" | "infra-bot" | "review-bot" | "human" | "unknown";
+
+export function classifyCommenter(login: string | null): Commenter {
+  if (!login) return "unknown";
+  if (AGENT_LOGINS.has(login)) return "agent";
+  if (REVIEW_BOTS.has(login)) return "review-bot";
+  if (INFRA_BOTS.has(login)) return "infra-bot";
+  // An unrecognised `[bot]` is automation nobody has classified. Not a human, and not
+  // a reviewer we know how to talk to.
+  if (login.endsWith("[bot]")) return "infra-bot";
+  return "human";
+}
+
 export function isBot(login: string | null): boolean {
   if (!login) return false;
   return (
@@ -108,10 +130,15 @@ interface PrDetail {
   inMergeQueue: boolean;
   mergeQueuedAt: string | null;
   threads: {
+    id: string | null;
     isResolved: boolean;
     isOutdated: boolean;
     path: string | null;
-    comments: { nodes: { author: { login: string } | null; createdAt: string; body: string }[] };
+    line: number | null;
+    comments: {
+      totalCount: number;
+      nodes: { author: { login: string } | null; createdAt: string; body: string }[];
+    };
   }[];
   lastCommentBy: string | null;
 }
@@ -377,8 +404,12 @@ async function fetchPrDetails(
       number
       # Review-thread resolution is the ONLY thing here REST cannot answer.
       reviewThreads(first: 50) {
-        nodes { isResolved isOutdated path
-          comments(last: 1) { nodes { author { login } createdAt body } } }
+        # id is what a reply or a resolve is addressed to — without it an agent can
+        # read a thread and not answer it. first:10 rather than last:1 because
+        # answering needs the conversation, not its final line; totalCount says when
+        # that was truncated, and a thread longer than ten is one to hand back anyway.
+        nodes { id isResolved isOutdated path line
+          comments(first: 10) { totalCount nodes { author { login } createdAt body } } }
       }
       # Rolled-up CI. REST would need combined-status AND check-runs merged by
       # hand (two more requests per PR), so it stays here for now.
@@ -581,14 +612,26 @@ function toPullRequest(
   const unresolvedThreads = (detail?.threads ?? [])
     .filter((t) => !t.isResolved)
     .map((t) => {
-      const last = t.comments?.nodes?.[0];
+      const nodes = t.comments?.nodes ?? [];
+      // The query now asks for the thread in order, so "last" is the end of it.
+      // It used to ask for `last: 1`, where the only element WAS the last.
+      const last = nodes[nodes.length - 1];
       const login = last?.author?.login ?? null;
       return {
+        id: t.id ?? null,
         path: t.path,
+        line: t.line ?? null,
         isOutdated: t.isOutdated,
         lastCommentBy: login,
         lastCommentAt: last?.createdAt ?? null,
         lastCommentBody: last?.body ?? null,
+        comments: nodes.map((c) => ({
+          author: c.author?.login ?? null,
+          at: c.createdAt,
+          body: c.body,
+        })),
+        /** What the thread actually holds, which may exceed what was fetched. */
+        commentCount: t.comments?.totalCount ?? nodes.length,
         owed: whoOwes(login, viewer),
       } satisfies ReviewThread;
     });

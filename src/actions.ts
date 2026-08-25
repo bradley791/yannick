@@ -1,4 +1,6 @@
-import { CONFIG_PATH, loadConfig, type Capabilities } from "./config.ts";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { CONFIG_DIR, CONFIG_PATH, loadConfig, type Capabilities } from "./config.ts";
 import { run, shellQuote } from "./sh.ts";
 import { orcaJson, shortBranch } from "./orcacli.ts";
 import { assertClean, type Scrubbed } from "./scrub.ts";
@@ -161,6 +163,68 @@ export async function createWorktree(opts: {
     branch: shortBranch(wt.branch ?? null) ?? undefined,
     detail: wt.path ? `created ${wt.branch ?? opts.name}` : "orca reported no worktree",
   };
+}
+
+// --- Worktrees: the one git write the orchestrator makes ------------------
+
+/**
+ * Check an **existing** branch out into a new worktree.
+ *
+ * Not `orca worktree create`, which always mints a *new* branch — there is no flag
+ * that checks out one that already exists (see `createWorktreeCommand`). So this is
+ * the orchestrator running git, which rule 3 otherwise forbids, and it earns the
+ * exception the same way `createWorktree` does: it is purely **additive**. One
+ * directory, no existing tree touched, no setup script, no branch created, and
+ * `removeWorktree` undoes it completely. It is strictly less invasive than the
+ * `createWorktree` capability, which runs arbitrary project shell and names a branch.
+ *
+ * Generic in the capability so a second agent needing an isolated tree does not have
+ * to reimplement the git — or, worse, reach for git of its own outside this file.
+ */
+export async function addWorktree(opts: {
+  capability: keyof Capabilities;
+  repoPath: string;
+  path: string;
+  branch: string;
+}): Promise<{ ok: boolean; path?: string; detail: string }> {
+  await requireCapability(opts.capability);
+
+  const r = await run(["git", "-C", opts.repoPath, "worktree", "add", opts.path, opts.branch], {
+    timeoutMs: 120_000,
+  });
+  if (!r.ok) return { ok: false, detail: `git worktree add failed: ${r.stderr.trim().slice(0, 200)}` };
+  return { ok: true, path: opts.path, detail: `created ${opts.path} on ${opts.branch}` };
+}
+
+/**
+ * Remove one, and prune the administrative entry with it.
+ *
+ * `within` is the directory the path must sit inside. A caller can only ever remove a
+ * tree it owns, which matters because the argument is a path and the operation
+ * deletes a directory.
+ *
+ * Deliberately not `--force`: if git still thinks the tree is dirty, the removal
+ * should fail loudly rather than quietly delete whatever was left in it.
+ */
+export async function removeWorktree(opts: {
+  capability: keyof Capabilities;
+  repoPath: string;
+  path: string;
+  within: string;
+}): Promise<ActionResult> {
+  await requireCapability(opts.capability);
+  if (opts.path !== opts.within && !opts.path.startsWith(`${opts.within}/`)) {
+    return { ok: false, detail: `${opts.path} is not inside ${opts.within}` };
+  }
+
+  const r = await run(["git", "-C", opts.repoPath, "worktree", "remove", opts.path], {
+    timeoutMs: 60_000,
+  });
+  if (!r.ok) {
+    return { ok: false, detail: `git worktree remove failed: ${r.stderr.trim().slice(0, 200)}` };
+  }
+  await run(["git", "-C", opts.repoPath, "worktree", "prune"], { timeoutMs: 30_000 });
+  return { ok: true, detail: `removed ${opts.path}` };
 }
 
 // --- Outbound: gated AND type-guarded ------------------------------------
@@ -571,93 +635,75 @@ export const RESUMED_PREFIX =
   "Continuing in this same session and checkout: re-read the current state of the branch and the PR " +
   "rather than trusting what you remember, then do the following.";
 
-// --- Tier 3: unattended delegation ---------------------------------------
-
 /**
- * The tools a conflict resolver may use, at subcommand granularity.
+ * Reply inside a review thread, where the question was asked.
  *
- * Deliberately not `Bash(gt:*)` / `Bash(git:*)`, which is what the original sketch
- * for this said. Those admit `gt sync -f` (which deletes branches), `gt submit
- * --no-verify` (which skips the repo's own pre-push checks), and `git push` /
- * `git rebase` / `git reset` — every one of which this repo's git rules forbid. The
- * rules are encoded here rather than only stated in the prompt, because a prompt is
- * a request and an allowlist is not. Anything unlisted prompts, and a prompt under
- * `-p` is a refusal, which is the direction to fail in.
- *
- * This is least privilege, NOT a sandbox: an allowlisted command still takes
- * arbitrary arguments. The narrowing is what matters, far more than the mode.
+ * Not `replyGithub`, which posts at the PR level. That is right for "here is what I
+ * changed in response to your review" and wrong for answering one question: the
+ * thread stays unanswered, the reviewer stays owed, and the board goes on saying so.
+ * GraphQL is the only way in — REST cannot address a review thread.
  */
-export const CONFLICT_TOOLS = [
-  "Bash(gt sync --no-interactive)",
-  "Bash(gt restack:*)",
-  "Bash(gt continue:*)",
-  "Bash(gt status:*)",
-  "Bash(gt ls:*)",
-  "Bash(gt log:*)",
-  "Bash(gt modify:*)",
-  "Bash(gt submit --stack)",
-  "Bash(git add:*)",
-  "Bash(git status:*)",
-  "Bash(git diff:*)",
-  "Bash(git log:*)",
-  "Bash(git checkout --theirs bun.lock)",
-  "Bash(bun install)",
-  "Bash(bun run type-check:*)",
-  "Bash(bun run verify:affected:*)",
-  "Read",
-  "Edit",
-  "Glob",
-  "Grep",
-];
+export async function replyToThread(threadId: string, body: Scrubbed): Promise<ActionResult> {
+  await requireCapability("replyComments");
+  assertClean(body);
 
-/**
- * The task text for a resolution nobody is watching.
- *
- * Separate from `conflictTask()` rather than a flag on it, for two reasons. That one
- * offers `git push --force-with-lease` on the non-stacked path, which this repo bans
- * outright, and a test pins that wording on purpose. And this one needs clauses a
- * supervised hand-off does not: what to do about the lockfile, what to verify, and —
- * most importantly — that stopping is a success.
- *
- * Pure and exported so the wording is testable.
- */
-export function autoConflictTask(facts: {
-  pr?: number;
-  branch: string;
-  base: string;
-  paths: string[];
-}): string {
-  const target = facts.pr ? `PR #${facts.pr}` : `branch ${facts.branch}`;
-  const stacked = facts.base !== "main";
-
-  return [
-    `Resolve the merge conflicts blocking ${target} (branch ${facts.branch}, base ${facts.base}).`,
-    facts.paths.length
-      ? `A dry-run merge says these conflict: ${facts.paths.join(", ")}. Expect more to appear as the stack replays.`
-      : "",
-    stacked
-      ? `This branch is STACKED on ${facts.base}, not on main — use \`gt sync\` then \`gt restack\` so the rest of the stack stays attached. Do not rebase it directly onto main.`
-      : "Its base is main — `gt sync` then `gt restack`.",
-    "Never use `git push`, `git pull`, or `git rebase`. This repo is Graphite-native and those corrupt the stack.",
-    "Resolve every conflict on the merits, keeping both sides' intent rather than taking one side wholesale.",
-    "`bun.lock` is the exception: always resolve it with `git checkout --theirs bun.lock && bun install`, never by hand.",
-    "Before pushing, run `bun run type-check` and then `bun run verify:affected`. Never pass `--no-verify`.",
-    stacked
-      ? "Then push with `gt submit --stack`, so every PR above this one is updated too."
-      : "Then push with `gt submit`.",
-    "IF ANYTHING IS UNEXPECTED — a conflict you cannot resolve on the merits, a failing test you did not cause, " +
-      "a command that errors — STOP. Leave the tree exactly as it is so `gt continue` still works. Do not run " +
-      "`git reset`, do not run `gt undo`, do not delete a branch, do not force anything through. " +
-      "Stopping is the successful outcome here, not a failure.",
-    "Nobody is watching this run and there is no one to ask, so a question means stop.",
-    "Finish by saying what you changed and anything you were unsure about. Do not merge the PR.",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  const r = await run(
+    [
+      "gh",
+      "api",
+      "graphql",
+      "-f",
+      "query=mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(" +
+        "input:{pullRequestReviewThreadId:$t,body:$b}){comment{url}}}",
+      "-f",
+      `t=${threadId}`,
+      "-f",
+      `b=${String(body)}`,
+    ],
+    { timeoutMs: 30_000 },
+  );
+  return { ok: r.ok, detail: (r.ok ? r.stdout : r.stderr).trim().slice(0, 300) };
 }
+
+/**
+ * Mark a thread resolved.
+ *
+ * Its own capability, and deliberately not folded into the reply. A wrong reply is
+ * recoverable in public — you post a correction and both are visible. Resolving
+ * removes the thread from the reviewer's default view, so a wrong resolve does not
+ * read as a mistake, it reads as agreement, and the person who loses is the reviewer
+ * who never learns their point went unanswered.
+ */
+export async function resolveThread(threadId: string): Promise<ActionResult> {
+  await requireCapability("resolveThreads");
+
+  const r = await run(
+    [
+      "gh",
+      "api",
+      "graphql",
+      "-f",
+      "query=mutation($t:ID!){resolveReviewThread(input:{threadId:$t}){thread{isResolved}}}",
+      "-f",
+      `t=${threadId}`,
+    ],
+    { timeoutMs: 30_000 },
+  );
+  return { ok: r.ok, detail: (r.ok ? r.stdout : r.stderr).trim().slice(0, 300) };
+}
+
+// --- Tier 3: unattended delegation ---------------------------------------
 
 export interface AgentRun extends ActionResult {
   sessionId?: string;
+  /**
+   * The `structured_output` field, when a schema was demanded.
+   *
+   * Validated by the CLI against the schema before it gets here, so a caller that
+   * asked for a shape either gets that shape or gets nothing — never prose it has to
+   * guess at, which is the failure mode that makes an agent's verdict unusable.
+   */
+  structured?: unknown;
   /** Raw stdout+stderr, for the log file. Never rendered anywhere. */
   log: string;
   timedOut: boolean;
@@ -684,10 +730,22 @@ export interface AgentRun extends ActionResult {
 export async function runAgentAction(
   checkoutPath: string,
   task: string,
-  opts: { name?: string; timeoutMs?: number; maxBudgetUsd?: number } = {},
+  opts: {
+    /** Which grant authorises this run. Named by the agent, checked here. */
+    capability: keyof Capabilities;
+    /** The agent's entire authority. See its own `task.ts` for what and why. */
+    allowedTools: readonly string[];
+    name?: string;
+    timeoutMs?: number;
+    maxBudgetUsd?: number;
+    /** JSON Schema. Forces the run to return a value rather than a paragraph. */
+    jsonSchema?: unknown;
+    /** Extra caps for an agent whose job is bounded. */
+    maxTurns?: number;
+  },
 ): Promise<AgentRun> {
-  await requireCapability("resolveConflicts");
-  const { name = "orch:conflict", timeoutMs = 30 * 60_000, maxBudgetUsd = 10 } = opts;
+  await requireCapability(opts.capability);
+  const { name = "orch:agent", timeoutMs = 30 * 60_000, maxBudgetUsd = 10 } = opts;
 
   return withCheckoutLock(checkoutPath, async () => {
     const argv = [
@@ -702,10 +760,12 @@ export async function runAgentAction(
       "--max-budget-usd",
       String(maxBudgetUsd),
       "--allowedTools",
-      ...CONFLICT_TOOLS,
+      ...opts.allowedTools,
       "--disallowedTools",
       "WebFetch",
       "WebSearch",
+      ...(opts.jsonSchema ? ["--json-schema", JSON.stringify(opts.jsonSchema)] : []),
+      ...(opts.maxTurns ? ["--max-turns", String(opts.maxTurns)] : []),
       task,
     ];
 
@@ -717,22 +777,25 @@ export async function runAgentAction(
     const timedOut = !r.ok && Date.now() - started >= timeoutMs - 1_000;
 
     let sessionId: string | undefined;
+    let structured: unknown;
     let detail = r.ok ? "resolution agent finished" : `resolution agent exited ${r.code}`;
     try {
       const parsed = JSON.parse(r.stdout) as {
         is_error?: boolean;
         result?: string;
         session_id?: string;
+        structured_output?: unknown;
       };
       sessionId = parsed.session_id;
+      structured = parsed.structured_output;
       if (typeof parsed.result === "string") detail = parsed.result.slice(0, 400);
-      if (parsed.is_error) return { ok: false, detail, sessionId, log, timedOut };
+      if (parsed.is_error) return { ok: false, detail, sessionId, structured, log, timedOut };
     } catch {
       // Non-JSON stdout means the run died before it could report. The exit code
       // still tells us whether to believe it.
     }
 
-    return { ok: r.ok, detail, sessionId, log, timedOut };
+    return { ok: r.ok, detail, sessionId, structured, log, timedOut };
   });
 }
 

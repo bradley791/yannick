@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseMergeTree } from "./collect/conflicts.ts";
+import { parseMergeTree } from "./probe.ts";
 
 // Shapes copied from real `git merge-tree --write-tree` runs against this repo's
 // own stacks, so the parser is pinned to what git actually emits.

@@ -10,7 +10,6 @@ import { checkoutLabel, ticketFromBranch, ticketFromText, type Stream } from "./
  * invisible precisely because no single tool is wrong.
  */
 export type DriftKind =
-  | "ticket-no-branch"
   | "ticket-stale-vs-pr"
   | "branch-no-ticket"
   | "pr-no-ticket"
@@ -33,30 +32,17 @@ export function findDrift(snapshot: Snapshot, streams: Stream[]): Drift[] {
   if (snapshot.githubHealth === "failed") return drift;
   const myPrs = snapshot.pullRequests.filter((p) => p.role === "mine");
 
-  // Tickets in a started state with no branch anywhere — either not really
-  // started, or the branch lives somewhere this machine can't see.
-  const branchTickets = new Set(
-    [
-      ...streams.map((s) => s.ticket),
-      ...snapshot.graphite.map((g) => ticketFromBranch(g.branch)),
-      ...myPrs.map((p) => ticketFromBranch(p.branch) ?? ticketFromText(p.title)),
-    ].filter((t): t is string => Boolean(t)),
-  );
-
-  for (const issue of snapshot.issues) {
-    if (issue.stateType !== "started") continue;
-    if (branchTickets.has(issue.identifier)) continue;
-    // Linear links a PR to this issue, so a PR exists whether or not our PR
-    // collection happened to return it. Never claim "no PR anywhere" over that.
-    if (issue.prNumbers.length > 0) continue;
-    // A parent tracking children is expected to have no branch of its own.
-    if (snapshot.issues.some((i) => i.parent === issue.identifier)) continue;
-    drift.push({
-      kind: "ticket-no-branch",
-      ticket: issue.identifier,
-      summary: `${issue.identifier} is "${issue.state}" but has no branch or PR anywhere`,
-    });
-  }
+  // There is deliberately no "started ticket with no branch anywhere" rule.
+  //
+  // It assumed every started ticket produces code, and plenty do not: ENT-1084 was
+  // "Notion Doc on metronome and rate cards", In Progress and correct to be, and the
+  // panel called it drift. Nothing in the data separates that from a code ticket
+  // somebody forgot to branch for — no label, and Linear mints `gitBranchName` for
+  // every issue whether or not one is ever cut, so it is not evidence of intent
+  // either. A rule that cannot tell the wanted case from the unwanted one is a rule
+  // that reports the *state of the world* rather than a discrepancy, which is not
+  // what this panel is for. Removed rather than narrowed, because there was nothing
+  // sound to narrow it on.
 
   // Ticket still open while every linked PR has actually landed.
   //
@@ -182,9 +168,8 @@ export function findDrift(snapshot: Snapshot, streams: Stream[]): Drift[] {
 /**
  * At most one entry per ticket.
  *
- * `ticket-no-branch` and `ticket-stale-vs-pr` both render as a single
- * "update this ticket" card, so a ticket matching both produced two rows saying
- * the same thing with different ids.
+ * Several kinds render as the same "update this ticket" card, so a ticket matching
+ * more than one produced two rows saying the same thing with different ids.
  */
 function dedupeByTicket(drift: Drift[]): Drift[] {
   const seen = new Set<string>();
@@ -215,11 +200,6 @@ export function driftSteps(d: Drift): string[] {
       return [
         `Add "Resolves <TICKET>" to #${d.pr}'s body`,
         "Or create the ticket if none exists",
-      ];
-    case "ticket-no-branch":
-      return [
-        `Start a branch for ${d.ticket}, or move it back to Todo`,
-        "Whichever is true — it is currently claiming to be in progress",
       ];
     case "ticket-stale-vs-pr":
       return [

@@ -643,7 +643,6 @@ export function deriveAttention(
   // tidy up.
   const BOOKKEEPING: DriftKind[] = [
     "ticket-stale-vs-pr",
-    "ticket-no-branch",
     "branch-no-ticket",
     "pr-no-ticket",
   ];

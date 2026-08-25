@@ -23,7 +23,7 @@ const OK: Ownership = { ok: true };
  * Automation accounts. A PR opened by your own bot is not a branch you authored,
  * and the bot may still be pushing to it.
  */
-const AGENT_LOGINS = new Set(
+export const AGENT_LOGINS = new Set(
   (process.env.YANNICK_AGENT_LOGINS ?? "")
     .split(",")
     .map((s) => s.trim())
